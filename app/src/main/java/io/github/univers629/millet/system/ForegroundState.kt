@@ -100,6 +100,7 @@ object ForegroundState {
         screenOn = on
         when (on) {
             false -> {
+                SystemState.lastToFrontPackage = ""
                 snapshot = Snapshot(nowProvider(), emptySet(), emptySet(), emptyMap())
                 releaseHandler()// 熄屏后不再保留采样线程
             }

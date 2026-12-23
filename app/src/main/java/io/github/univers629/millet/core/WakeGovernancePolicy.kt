@@ -119,6 +119,22 @@ object BroadcastGovernancePolicy {
     fun isProxyNotifyPushSender(callerPackage: String?): Boolean =
         callerPackage != null && callerPackage in PUSH_PROXY_NOTIFY_SENDERS
 
+    /**
+     * 判定推送广播动作是否属于用户主动点击通知触发的回调
+     * （如 MiPush `MESSAGE_CLICKED` / `CLICK_MESSAGE`、HMS `.CLICK`）。
+     * 点击回调属于用户显式打开应用，不应被归入代发通知拦截或 `proxyNotifyCovered` 压制。
+     */
+    fun isPushNotificationClickAction(action: String?): Boolean {
+        if (action.isNullOrEmpty()) return false
+        val lower = action.lowercase()
+        return lower.contains("message_clicked") ||
+            lower.contains("click_message") ||
+            lower.contains("notification_click") ||
+            lower.contains("notify_click") ||
+            lower.contains("click_notification") ||
+            lower.endsWith(".click")
+    }
+
     fun isVerifiedPushBroadcast(action: String?, callerPackage: String?): Boolean {
         if (action.isNullOrEmpty()) return false
         if (callerPackage != null && callerPackage in VERIFIED_PUSH_SENDERS) {

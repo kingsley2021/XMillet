@@ -15,6 +15,7 @@ import io.github.univers629.millet.core.VersionGate
 import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicReference
 import java.util.concurrent.locks.ReentrantLock
 
 /**
@@ -53,9 +54,14 @@ object SystemState {
     @Volatile
     var deviceIdleController: Any? = null
 
+    private val lastToFrontPackageRef = AtomicReference("")
+
     /** S20 记录最近一次因 toFront/Activity Start 解冻的应用包名（用于配合 screen on 例外放行） */
-    @Volatile
-    var lastToFrontPackage: String = ""
+    var lastToFrontPackage: String
+        get() = lastToFrontPackageRef.get()
+        set(value) {
+            lastToFrontPackageRef.set(value)
+        }
 
     /**
      * 系统推送 handoff 有效期。
@@ -139,6 +145,7 @@ object SystemState {
      *
      * 先匹配 [lastToFrontPackage]；否则读 [ForegroundState] 的异步快照。快照缺失时按「可能在前台」
      * 放行，避免钩子线程为了判定去等待平台锁（曾因此在 WMS 锁内等 AMS 锁，触发 watchdog 重启）。
+     * 该保守策略专用于「冻结前防误冻」路径。
      */
     fun isPackageCurrentlyForeground(packageName: String?): Boolean {
         if (packageName.isNullOrEmpty()) return false
@@ -146,6 +153,35 @@ object SystemState {
         if (lastToFrontPackage == packageName) return true
         // 快照不可用时按「可能在前台」放行：钩子线程不能为了判定去等待平台锁。
         return ForegroundState.isForeground(packageName) ?: true
+    }
+
+    /**
+     * 解冻/广播放行闸门专用的严格前台判断：
+     * - 熄屏直接返回 false；
+     * - 快照过期（> 8s）时仍异步触发刷新，但不按「可能在前台」放行，
+     *   避免已冻结的后台应用在快照过期窗口被误判为前台而绕过 `blockThawSet` / `ignoreNetworkWakeSet`
+     *   （或导致 `thawUid` 放行后中途刷新完成、多进程出现部分进程解冻而部分仍冻结的半解冻状态）；
+     * - 真正的用户切前台/点通知解冻已在 `GateDecision.decideThaw` 顶部按 reason 无条件放行，
+     *   并叠加 [isUidGreezeForegroundForThaw] 无锁实时字段兜底。
+     */
+    fun isPackageCurrentlyForegroundForThaw(packageName: String?): Boolean {
+        if (packageName.isNullOrEmpty()) return false
+        if (ForegroundState.isScreenOff) return false
+        if (lastToFrontPackage == packageName) return true
+        return ForegroundState.isForeground(packageName) == true
+    }
+
+    /** 应用实际冻结后若仍记录在 [lastToFrontPackage]，原子清空以防切回桌面后残留过期前台标记。 */
+    fun clearLastToFrontIfMatches(uids: Collection<Int>) {
+        val current = lastToFrontPackageRef.get()
+        if (current.isEmpty()) return
+        for (uid in uids) {
+            if (uid < 10000) continue
+            if (current in resolvePackagesForUid(uid)) {
+                lastToFrontPackageRef.compareAndSet(current, "")
+                return
+            }
+        }
     }
 
     private class GreezeForegroundFields(
@@ -159,8 +195,25 @@ object SystemState {
     private var greezeForegroundFields: GreezeForegroundFields? = null
 
     /**
+     * 判定 Greeze 实时前台 UID：
+     * - 熄屏或非托管 UID 返回 false；
+     * - 仅采信 `mTopAppUid` 与 OS4 启动态 `mLaunchingAppUid`（两者均在切页/回桌面/启动结束时即时更新），
+     *   不读取切页滞后的 `mCurResumedUid` 或回桌面后可能滞留旧应用的 `mMoveToFrontUid`/`mLaunchModeUid`。
+     */
+    internal fun isGreezeForegroundUid(
+        uid: Int,
+        screenOn: Boolean?,
+        topAppUid: Int,
+        launchingAppUid: Int,
+    ): Boolean {
+        if (uid < 10000) return false
+        if (screenOn == false) return false
+        return topAppUid == uid || launchingAppUid == uid
+    }
+
+    /**
      * 解冻热路径专用实时前台兜底：亮屏状态下无锁读取 `GreezeManagerService` 的
-     * `mTopAppUid`（MIUI 14–OS4）与 `mLaunchingAppUid`（OS4），避免切回前台时受快照缓存延迟误拦。
+     * `mTopAppUid` 与 `mLaunchingAppUid`，避免切回前台或通知跳转瞬间受快照缓存延迟误拦。
      * 熄屏时返回 false，仅用于解冻放行，不影响冻结判定。
      */
     fun isUidGreezeForegroundForThaw(uid: Int): Boolean {
@@ -175,11 +228,36 @@ object SystemState {
             launchingAppUid = XReflect.findFieldOrNull(clazz, "mLaunchingAppUid"),
         ).also { greezeForegroundFields = it }
         val isScreenOn = runCatching { fields.screenOn?.getBoolean(greeze) }.getOrNull()
-        if (isScreenOn == false) return false
-        val topUid = runCatching { fields.topAppUid?.getInt(greeze) }.getOrNull()
-        if (topUid == uid) return true
-        val launchingUid = runCatching { fields.launchingAppUid?.getInt(greeze) }.getOrNull()
-        return launchingUid == uid
+        val topAppUid = runCatching { fields.topAppUid?.getInt(greeze) }.getOrNull() ?: -1
+        val launchingAppUid = runCatching { fields.launchingAppUid?.getInt(greeze) }.getOrNull() ?: -1
+        return isGreezeForegroundUid(
+            uid = uid,
+            screenOn = isScreenOn,
+            topAppUid = topAppUid,
+            launchingAppUid = launchingAppUid,
+        )
+    }
+
+    private class LaunchModeMethodHolder(
+        val owner: Class<*>,
+        val method: java.lang.reflect.Method?,
+    )
+
+    @Volatile
+    private var launchModeRunningHolder: LaunchModeMethodHolder? = null
+
+    /** 判断 `AurogonImmobulusMode` 当前是否处于 Launch Mode 窗口（`mHandler.hasMessages(106)`）。 */
+    fun isRunningLaunchMode(): Boolean {
+        val aurogon = aurogonService ?: return false
+        val clazz = aurogon.javaClass
+        val holder = launchModeRunningHolder?.takeIf { it.owner === clazz } ?: LaunchModeMethodHolder(
+            owner = clazz,
+            method = runCatching { XReflect.findMethodExact(clazz, "isRunningLaunchMode") }.getOrNull(),
+        ).also { launchModeRunningHolder = it }
+        val method = holder.method ?: return false
+        return runCatching {
+            io.github.univers629.millet.core.ModernInvokerCache.invokeOrigin(method, aurogon) as? Boolean
+        }.getOrNull() == true
     }
 
     /** S2 构造器直接传入的系统 Context 备份 */
@@ -1493,6 +1571,13 @@ object SystemState {
     @Volatile
     private var primaryUserWhiteSnapshotInitialized: Boolean = false
 
+    /** 主用户强制冻结（`forceFreezeSet`）包名快照，供 S44 覆写官方本地/亮屏白名单无分配读取。 */
+    @Volatile
+    private var primaryUserForceFreezePackageSnapshot: Set<String> = emptySet()
+
+    @Volatile
+    private var primaryUserForceFreezeSnapshotInitialized: Boolean = false
+
     /** 刷新主用户免冻白名单包名快照；非热路径上同步展开同 UID 共享兄弟包并预热 [UidPackageCache]。 */
     fun refreshPrimaryUserWhitePackageSnapshot(expandSharedUid: Boolean = true): Set<String> {
         val primaryWhite = AppUidUtils.policyPackagesForUser(
@@ -1507,6 +1592,17 @@ object SystemState {
         primaryUserWhitePackageSnapshot = expanded
         primaryUserWhiteSnapshotInitialized = true
         return expanded
+    }
+
+    /** 刷新主用户强制冻结包名快照（仅主用户条目，热路径零 PMS 调用）。 */
+    fun refreshPrimaryUserForceFreezePackageSnapshot(): Set<String> {
+        val primaryForce = AppUidUtils.policyPackagesForUser(
+            PrefReader.systemPrefs.forceFreezeSet,
+            AppUidUtils.PRIMARY_USER_ID
+        )
+        primaryUserForceFreezePackageSnapshot = primaryForce
+        primaryUserForceFreezeSnapshotInitialized = true
+        return primaryForce
     }
 
     /**
@@ -1545,6 +1641,14 @@ object SystemState {
             refreshPrimaryUserWhitePackageSnapshot(expandSharedUid = false)
         }
         return packageName in primaryUserWhitePackageSnapshot
+    }
+
+    /** 包名是否属于主用户显式配置的强制冻结名单（热路径零 PMS 调用）。 */
+    fun isPrimaryUserForceFreezePackage(packageName: String): Boolean {
+        if (!primaryUserForceFreezeSnapshotInitialized) {
+            refreshPrimaryUserForceFreezePackageSnapshot()
+        }
+        return packageName in primaryUserForceFreezePackageSnapshot
     }
 
     /**
@@ -1631,6 +1735,8 @@ object SystemState {
             injectedUserWhiteEntries.clear()
             primaryUserWhitePackageSnapshot = emptySet()
             primaryUserWhiteSnapshotInitialized = false
+            primaryUserForceFreezePackageSnapshot = emptySet()
+            primaryUserForceFreezeSnapshotInitialized = false
         }
     }
 
@@ -1833,6 +1939,13 @@ object SystemState {
         isUidFrozenMethod = null
         dynamicIslandMethod = null
         dynamicIslandResolved = false
+        lastToFrontPackage = ""
+        greezeForegroundFields = null
+        launchModeRunningHolder = null
+        primaryUserWhitePackageSnapshot = emptySet()
+        primaryUserWhiteSnapshotInitialized = false
+        primaryUserForceFreezePackageSnapshot = emptySet()
+        primaryUserForceFreezeSnapshotInitialized = false
         pidFreezeLock.lock()
         try {
             uidPidFreezeTable.clear()

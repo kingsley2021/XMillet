@@ -53,7 +53,9 @@ object ActiveImeTracker {
     private var refreshExecutor: ExecutorService? = null
 
     private val mainRefreshInFlight = AtomicBoolean(false)
+    private val mainRefreshPending = AtomicBoolean(false)
     private val userRefreshInFlight = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
+    private val userRefreshPending = java.util.concurrent.ConcurrentHashMap.newKeySet<Int>()
 
     @Volatile
     private var hotReloading = false
@@ -87,7 +89,9 @@ object ActiveImeTracker {
             cachedAutofillPackage = null
             userServices.clear()
             userRefreshInFlight.clear()
+            userRefreshPending.clear()
             mainRefreshInFlight.set(false)
+            mainRefreshPending.set(false)
             lastRefreshUptimeMs = 0L
             unregisterObserverLocked()
         }
@@ -218,27 +222,49 @@ object ActiveImeTracker {
             ?: refreshUserServices(ctx, userId)?.roles
     }
 
+    /** 启动或热重载后异步预热主用户角色缓存，避免钩子首帧冷启动落入未知保守态。 */
+    fun warmUpAsync(context: Context?) {
+        if (hotReloading) return
+        val ctx = context ?: return
+        requestBackgroundRefresh(ctx)
+        requestBackgroundUserRefresh(ctx, AppUidUtils.PRIMARY_USER_ID)
+    }
+
     private fun resolveUserServices(context: Context?, userId: Int): UserServices? {
         val ctx = context ?: return null
+        val cached = userServices[userId]
         val now = SystemClock.uptimeMillis()
-        userServices[userId]?.takeIf { now - it.refreshedAt in 0..REFRESH_FALLBACK_INTERVAL_MS }?.let { return it }
+        val fresh = cached != null && (
+            (userId == AppUidUtils.PRIMARY_USER_ID && observerRegistered.get()) ||
+                (now - cached.refreshedAt in 0..REFRESH_FALLBACK_INTERVAL_MS)
+            )
+        if (fresh) return cached
         requestBackgroundUserRefresh(ctx, userId)
-        return null
+        // Stale-while-revalidate：缓存已过期但有旧值时先沿用旧快照并后台刷新，
+        // 避免钩子线程在持有平台锁时同步读 Settings.Secure，也不因 30 秒 TTL 到期抖动为 UNKNOWN。
+        return cached
     }
 
     /** 未命中缓存时在后台读取设置并注册观察者；失败返回 null，调用方按「未知」保守处理。 */
-    private fun requestBackgroundRefresh(context: Context) {
+    private fun requestBackgroundRefresh(context: Context, force: Boolean = false) {
         if (hotReloading) return
+        if (force) mainRefreshPending.set(true)
         val executor = ensureRefreshExecutor() ?: return
         if (!mainRefreshInFlight.compareAndSet(false, true)) return
         runCatching {
             executor.execute {
                 try {
                     ensureObserver(context)
-                    if (!isCacheFresh()) refresh(context)
+                    do {
+                        val forced = mainRefreshPending.getAndSet(false)
+                        if (forced || !isCacheFresh()) refresh(context)
+                    } while (mainRefreshPending.get() && !hotReloading)
                 } catch (_: Throwable) {
                 } finally {
                     mainRefreshInFlight.set(false)
+                    if (mainRefreshPending.get() && !hotReloading) {
+                        requestBackgroundRefresh(context, force = false)
+                    }
                 }
             }
         }.onFailure {
@@ -246,18 +272,25 @@ object ActiveImeTracker {
         }
     }
 
-    private fun requestBackgroundUserRefresh(context: Context, userId: Int) {
+    private fun requestBackgroundUserRefresh(context: Context, userId: Int, force: Boolean = false) {
         if (hotReloading) return
+        if (force) userRefreshPending.add(userId)
         val executor = ensureRefreshExecutor() ?: return
         if (!userRefreshInFlight.add(userId)) return
         runCatching {
             executor.execute {
                 try {
                     ensureObserver(context)
-                    refreshUserServices(context, userId)
+                    do {
+                        userRefreshPending.remove(userId)
+                        refreshUserServices(context, userId)
+                    } while (userId in userRefreshPending && !hotReloading)
                 } catch (_: Throwable) {
                 } finally {
                     userRefreshInFlight.remove(userId)
+                    if (userId in userRefreshPending && !hotReloading) {
+                        requestBackgroundUserRefresh(context, userId, force = false)
+                    }
                 }
             }
         }.onFailure {
@@ -337,8 +370,12 @@ object ActiveImeTracker {
                 val observer = object : ContentObserver(Handler(looper)) {
                     override fun onChange(selfChange: Boolean) {
                         if (hotReloading) return
-                        userServices.clear()
-                        refresh(appCtx)
+                        // 变更时就地异步覆盖各活跃用户快照，不在主线程同步 IPC，也不清空缓存制造冷启动空窗。
+                        val activeUsers = userServices.keys.toList()
+                        requestBackgroundRefresh(appCtx, force = true)
+                        for (userId in activeUsers) {
+                            requestBackgroundUserRefresh(appCtx, userId, force = true)
+                        }
                     }
                 }
                 // Keep the cleanup handle before the first URI registration.

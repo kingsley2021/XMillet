@@ -5,6 +5,7 @@ import io.github.univers629.millet.core.ActiveImeTracker
 import io.github.univers629.millet.core.AppGateContext
 import io.github.univers629.millet.core.AppUidUtils
 import io.github.univers629.millet.core.BroadcastGateVerdict
+import io.github.univers629.millet.core.BuiltinProtect
 import io.github.univers629.millet.core.DeoptimizeTarget
 import io.github.univers629.millet.core.FreezeReasonClassifier
 import io.github.univers629.millet.core.GateDecision
@@ -213,15 +214,19 @@ object FreezeGateHooks {
             isGreezeReady = SystemState.isGreezeReady,
             isUidFrozen = { SystemState.isUidFrozen(uid) },
             isCurrentlyForeground = {
-                allPackages.any { SystemState.isPackageCurrentlyForeground(it) } ||
-                    (includeGreezeLiveForeground && SystemState.isUidGreezeForegroundForThaw(uid))
+                if (includeGreezeLiveForeground) {
+                    allPackages.any { SystemState.isPackageCurrentlyForegroundForThaw(it) } ||
+                        SystemState.isUidGreezeForegroundForThaw(uid)
+                } else {
+                    allPackages.any { SystemState.isPackageCurrentlyForeground(it) }
+                }
             },
             serviceRoleProvider = {
                 var resolved = ServiceRoleProtection.NONE
                 for (candidate in allPackages) {
-                    // 必须走同步解析：异步缓存在 30s TTL 过期后先返回 null（=未就绪），
-                    // 会导致每轮第一次冻结被「保守保护」拦下，应用因此长期保持热态。
-                    val role = ActiveImeTracker.resolveServiceRoleProtectionSync(
+                    // 钩子回调可能持有 AMS/Greeze/Immobulus 锁，必须走无阻塞缓存查询
+                    //（ActiveImeTracker 采用 stale-while-revalidate，既不同步 IPC 也不因 TTL 抖动）。
+                    val role = ActiveImeTracker.resolveServiceRoleProtection(
                         SystemState.systemContext, candidate, uid,
                     )
                     if (role.blocksFreeze) {
@@ -249,6 +254,19 @@ object FreezeGateHooks {
             isWidgetApp = { allPackages.any { SystemState.isWidgetApp(uid, it) } },
             isPushWakeGrace = { SystemState.isPushWakeGraceActive(uid) },
         )
+    }
+
+    private fun noteForegroundOrNotificationThaw(uid: Int, pkg: String?, reason: String) {
+        if (!SystemState.isGreezeReady) return
+        if (isToFrontReason(reason)) {
+            if (!pkg.isNullOrEmpty()) {
+                SystemState.lastToFrontPackage = pkg
+            }
+        } else if (FreezeReasonClassifier.isNotificationOpenReason(reason)) {
+            // 仅授予短时 handoff 窗口以放行通知点击后的二次广播或 mipush 回调，
+            // 不写入 lastToFrontPackage（PendingNotify/notifi 也会在滑动清除或行内快捷操作时触发）。
+            SystemState.markPushHandoff(uid)
+        }
     }
 
     private fun thawInterceptRule(uid: Int, pkg: String?, reason: String, prefs: PrefsSnapshot): InterceptRule? =
@@ -279,39 +297,28 @@ object FreezeGateHooks {
     private val statsInvocations = java.util.Collections.synchronizedMap(
         java.util.WeakHashMap<UnifiedHookParam, StatsInvocation>())
     /**
-     * 当前线程上已进入的统计边界深度。
-     *
-     * 用计数器替代 `Thread.currentThread().stackTrace`：后者在持有 Greeze 锁的冻结/解冻热路径上
-     * 每次都要捕获整条栈，代价远高于一次计数。深度超过 [STATS_DEPTH_STALE_NS] 未更新时视为
-     * 之前某次调用没有配对退出（例如 before 里 blockSafely 或原方法抛异常），归零自愈。
+     * 当前线程上已进入的统计边界深度（使用 bootclasspath `LongArray(2)`：`[0]=depth`、`[1]=lastEnterNanos`，
+     * 退出归零时立即 `remove()`，避免在宿主线程的 `ThreadLocalMap` 中驻留模块类加载器对象）。
      */
-    private class StatsDepthSlot {
-        var depth: Int = 0
-        var lastEnterNanos: Long = 0L
-    }
-
-    private val statsDepth: ThreadLocal<StatsDepthSlot> = object : ThreadLocal<StatsDepthSlot>() {
-        override fun initialValue() = StatsDepthSlot()
-    }
-
-    // libcore 把 ThreadLocal.get() 标成 @Nullable（initialValue 可能返回 null），这里的槽位恒非空。
-    private fun statsDepthSlot(): StatsDepthSlot =
-        statsDepth.get() ?: StatsDepthSlot().also { statsDepth.set(it) }
+    private val statsDepth = ThreadLocal<LongArray>()
 
     private fun enterStatsDepth(): Boolean {
-        val slot = statsDepthSlot()
+        val slot = statsDepth.get() ?: LongArray(2).also { statsDepth.set(it) }
         val now = System.nanoTime()
-        // depth=当前嵌套层数，lastEnterNanos=最外层进入时刻。层数长时间不收尾说明上次调用没配对退出。
-        if (slot.depth != 0 && now - slot.lastEnterNanos > STATS_DEPTH_STALE_NS) slot.depth = 0
-        val outer = slot.depth == 0
-        if (outer) slot.lastEnterNanos = now
-        slot.depth++
+        if (slot[0] != 0L && now - slot[1] > STATS_DEPTH_STALE_NS) slot[0] = 0L
+        val outer = slot[0] == 0L
+        if (outer) slot[1] = now
+        slot[0] = slot[0] + 1L
         return outer
     }
 
     private fun leaveStatsDepth() {
-        val slot = statsDepthSlot()
-        if (slot.depth > 0) slot.depth--
+        val slot = statsDepth.get() ?: return
+        if (slot[0] > 1L) {
+            slot[0] = slot[0] - 1L
+        } else {
+            statsDepth.remove()
+        }
     }
 
     private fun beginStats(param: UnifiedHookParam, uids: Collection<Int>, reason: String, freeze: Boolean) {
@@ -394,6 +401,7 @@ object FreezeGateHooks {
             val accepted = if (param.throwable == null && !param.isSkipped) resolveEffectiveIds(param.result, argUids) else emptyList()
             val fromWho = (param.args.getOrNull(2) as? Int) ?: 0
             if (SystemState.isGreezeReady && accepted.isNotEmpty()) {
+                SystemState.clearLastToFrontIfMatches(accepted)
                 OomRetentionController.onUidsFrozen(accepted)
                 PostFreezeCompactor.onUidsFrozen(accepted)
                 MessageAppNetworkWake.onUidsFrozen(accepted)
@@ -571,6 +579,7 @@ object FreezeGateHooks {
             val accepted = if (param.result == true && param.throwable == null && !param.isSkipped) listOf(uid) else emptyList()
             val fromWho = (param.args.getOrNull(1) as? Int) ?: 0
             if (accepted.isNotEmpty()) {
+                SystemState.clearLastToFrontIfMatches(accepted)
                 OomRetentionController.onUidsFrozen(accepted)
                 PostFreezeCompactor.onUidsFrozen(accepted)
                 MessageAppNetworkWake.onUidsFrozen(accepted)
@@ -684,8 +693,59 @@ object FreezeGateHooks {
     )
 
     /**
+     * `S20(thawUid)` 放行当前线程解冻某 UID 期间登记于此，供内层 `S18(thawProcess)` 识别：
+     * 同一 `thawUid` 循环遍历该 UID 全部 PID 时必须保持原子放行，避免循环中途外部状态刷新
+     * 把前几个 PID 放行、后几个 PID 拦截，造成多进程部分解冻而部分仍冻结的半解冻状态。
+     * 仅使用 bootclasspath 类型（`java.util.ArrayDeque` / `Array<Any>`）并在栈空时 `remove()`，
+     * 不引入全局锁竞争，也不向宿主线程驻留模块类加载器引用。
+     */
+    private val authorizedThawUidStacks = ThreadLocal<java.util.ArrayDeque<Array<Any>>>()
+
+    internal fun enterAuthorizedThawUid(param: UnifiedHookParam, uid: Int) {
+        if (uid < 10000) return
+        val stack = authorizedThawUidStacks.get()
+            ?: java.util.ArrayDeque<Array<Any>>().also { authorizedThawUidStacks.set(it) }
+        stack.addLast(arrayOf(param, uid))
+    }
+
+    internal fun isAuthorizedThawUidOnCurrentThread(uid: Int): Boolean {
+        if (uid < 10000) return false
+        val stack = authorizedThawUidStacks.get() ?: return false
+        for (entry in stack) {
+            if (entry[1] == uid) return true
+        }
+        return false
+    }
+
+    internal fun exitAuthorizedThawUid(param: UnifiedHookParam) {
+        val stack = authorizedThawUidStacks.get() ?: return
+        val top = stack.peekLast()
+        if (top != null && top[0] === param) {
+            stack.removeLast()
+        } else {
+            val iter = stack.descendingIterator()
+            while (iter.hasNext()) {
+                if (iter.next()[0] === param) {
+                    iter.remove()
+                    break
+                }
+            }
+        }
+        if (stack.isEmpty()) {
+            authorizedThawUidStacks.remove()
+        }
+    }
+
+    /** 热重载卸载前清理反射常量缓存（在途调用的局部线程栈与弱引用表由各自 `after` 自行收尾）。 */
+    fun onHotReloading() {
+        policyCannotFreeze = null
+        policyFreezeAble = null
+    }
+
+    /**
      * S18（MSH(1)）：GreezeManagerService#thawProcess(int pid, int fromWho, String reason)
-     * 受 `simplifyLog` 装配期门控：从 `/proc/<pid>/status` 异步反查 UID 并更新进程解冻统计。
+     * `before` 拦截绕过 `thawUid` 的单进程解冻请求（同线程由 `S20` 放行的 `thawUid` 内部循环保持原子放行）；
+     * `after` 在 `simplifyLog` 开启时从 `/proc/<pid>/status` 异步反查 UID 并更新进程解冻统计。
      */
     fun buildS18ThawProcessHook(): HookSpec = HookSpec(
         id = "S18",
@@ -706,6 +766,7 @@ object FreezeGateHooks {
             val reason = (param.args.getOrNull(2) as? String) ?: return@HookSpec
             val uid = uidForPid(pid)
             if (uid < 10000) return@HookSpec
+            if (isAuthorizedThawUidOnCurrentThread(uid)) return@HookSpec
             val pkg = SystemState.getPackageNameForUid(uid) ?: return@HookSpec
             val prefs = PrefReader.systemPrefs
             val rule = thawInterceptRule(uid, pkg, reason, prefs) ?: return@HookSpec
@@ -754,16 +815,27 @@ object FreezeGateHooks {
             val uid = param.args.getOrNull(0) as? Int ?: return@HookSpec
             val reason = param.args.getOrNull(2) as? String ?: return@HookSpec
             beginStats(param, listOf(uid), reason, freeze = false)
-            val pkg = SystemState.getPackageNameForUid(uid) ?: return@HookSpec
+            val pkg = SystemState.getPackageNameForUid(uid)
+            if (pkg == null) {
+                enterAuthorizedThawUid(param, uid)
+                return@HookSpec
+            }
             val prefs = PrefReader.systemPrefs
-            if (SystemState.isGreezeReady && isToFrontReason(reason)) SystemState.lastToFrontPackage = pkg
-            val rule = thawInterceptRule(uid, pkg, reason, prefs) ?: return@HookSpec
+            noteForegroundOrNotificationThaw(uid, pkg, reason)
+            val rule = thawInterceptRule(uid, pkg, reason, prefs)
+            if (rule == null) {
+                enterAuthorizedThawUid(param, uid)
+                return@HookSpec
+            }
             if (param.blockSafely()) {
                 recordThawIntercept(uid, pkg, reason, rule, prefs)
                 finishStats(param, emptyList(), reason)
+            } else {
+                enterAuthorizedThawUid(param, uid)
             }
         },
         after = { param ->
+            exitAuthorizedThawUid(param)
             if ((param.method as? java.lang.reflect.Method)?.returnType != Boolean::class.javaPrimitiveType) return@HookSpec
             val uid = param.args.getOrNull(0) as? Int ?: return@HookSpec
             val reason = param.args.getOrNull(2) as? String ?: return@HookSpec
@@ -798,10 +870,14 @@ object FreezeGateHooks {
             val kept = ArrayList<Int>(uids.size)
             val blocked = ArrayList<Pair<Int, InterceptRule>>()
             val updateLastToFront = uids.size == 1 && SystemState.isGreezeReady && isToFrontReason(reason)
+            val isNotificationOpen = SystemState.isGreezeReady && FreezeReasonClassifier.isNotificationOpenReason(reason)
             for (uid in uids) {
                 val pkg = SystemState.getPackageNameForUid(uid)
                 if (updateLastToFront && !pkg.isNullOrEmpty()) {
-                    SystemState.lastToFrontPackage = pkg
+                    noteForegroundOrNotificationThaw(uid, pkg, reason)
+                } else if (isNotificationOpen) {
+                    // 双开与主应用同时冻结时 PendingIntentRecordImpl 会一次传入 2 个 UID，必须全部授予 handoff 窗口。
+                    SystemState.markPushHandoff(uid)
                 }
                 val rule = thawInterceptRule(uid, pkg, reason, prefs)
                 if (rule == null) kept.add(uid) else blocked.add(uid to rule)
@@ -965,6 +1041,7 @@ object FreezeGateHooks {
                     frozenPids.mapNotNull { pid -> uidForPid(pid).takeIf { it >= 10000 } }.distinct()
                 }
                 if (uidsForMaintenance.isNotEmpty()) {
+                    SystemState.clearLastToFrontIfMatches(uidsForMaintenance)
                     OomRetentionController.onUidsFrozen(uidsForMaintenance)
                     MessageAppNetworkWake.onUidsFrozen(uidsForMaintenance)
                 }
@@ -1105,6 +1182,16 @@ object FreezeGateHooks {
             val pushAction = param.args.getOrNull(4) as? String
             val pushCaller = (param.args.getOrNull(1) as? String)?.takeIf { it.isNotEmpty() }
             if (BroadcastGovernancePolicy.isVerifiedPushBroadcast(pushAction, pushCaller)) {
+                if (BroadcastGovernancePolicy.isPushNotificationClickAction(pushAction)) {
+                    // 用户点击厂商/小米推送代发通知时，推送进程会下发点击回调广播拉起目标应用；
+                    // 必须放行并授予短时 handoff 窗口，防止被 24 小时 proxyNotifyCovered 误拦。
+                    SystemState.markPushHandoff(calleeUid)
+                    SystemState.markPushWakeGrace(calleeUid)
+                    if (prefs.isLog) {
+                        Logger.info("推送通知点击放行解冻窗口: $pushCaller -> $calleePkg action=${pushAction ?: "-"}")
+                    }
+                    return@HookSpec true
+                }
                 if (BroadcastGovernancePolicy.isProxyNotifyPushSender(pushCaller)) {
                     // MiPush / 厂商推送会由推送服务代发通知栏消息，保持冻结即可拿到通知；
                     // 再放行应用侧唤醒会让应用自己又弹一条，出现「两条一样的通知」。
@@ -1124,7 +1211,10 @@ object FreezeGateHooks {
                     return@HookSpec true
                 }
             }
-            when (val verdict = GateDecision.decideBroadcastAllow(buildSystemGateContext(calleeUid, calleePkg), prefs)) {
+            when (val verdict = GateDecision.decideBroadcastAllow(
+                buildSystemGateContext(calleeUid, calleePkg, includeGreezeLiveForeground = true),
+                prefs,
+            )) {
                 is BroadcastGateVerdict.Intercept -> {
                     recordThawIntercept(calleeUid, calleePkg, "broadcast", verdict.rule, prefs)
                     false
@@ -1178,7 +1268,7 @@ object FreezeGateHooks {
             val reason = param.args.getOrNull(2) as? String ?: return@HookSpec
             val pkg = SystemState.getPackageNameForUid(uid) ?: return@HookSpec
             val prefs = PrefReader.systemPrefs
-            if (SystemState.isGreezeReady && isToFrontReason(reason)) SystemState.lastToFrontPackage = pkg
+            noteForegroundOrNotificationThaw(uid, pkg, reason)
             val rule = thawInterceptRule(uid, pkg, reason, prefs) ?: return@HookSpec
             if (param.blockSafely()) recordThawIntercept(uid, pkg, reason, rule, prefs)
         }
@@ -1327,9 +1417,11 @@ object FreezeGateHooks {
     )
 
     /**
-     * S30（OS1/OS2）：GreezeManagerService#notifyExcuteServices(int)
-     * OS1/OS2 单参重载直接拒掉 `uid > 19999`，导致后台启服务时双开冻结不会被解冻。
-     * OS3/OS4 改为 3 参且已自带 `userId == 999` 放行，通过 gate 自动跳过。
+     * S30（MIUI 14 / OS1 / OS2）：GreezeManagerService#notifyExcuteServices(int)
+     * 1. Launch Mode 3 秒窗口内对已冻结受管 UID 的后台服务调度按 `"execute_service"` 源头拦截
+     *    （先判 `isRunningLaunchMode()` 避免在 AMS 锁内高频触碰 `mFrozenPids`）；
+     * 2. 补齐 OS1/OS2 单参重载直接拒掉 `uid > 19999` 的双开服务解冻缺口。
+     * OS3/OS4 改为 3 参且已自带 `userId == 999` 放行，通过 gate 自动跳过并交由 S67 处理。
      */
     fun buildS30NotifyExecuteServicesHook(classLoader: ClassLoader): HookSpec = HookSpec(
         id = "S30",
@@ -1348,11 +1440,25 @@ object FreezeGateHooks {
         mode = HookMode.BEFORE,
         before = { param ->
             val uid = param.args.getOrNull(0) as? Int ?: return@HookSpec
-            if (!io.github.univers629.millet.core.AppUidUtils.isDualAppUid(uid)) return@HookSpec
-            if (!PrefReader.systemPrefs.freezeDualApp) return@HookSpec
+            val prefs = PrefReader.systemPrefs
+            if (SystemState.isGreezeReady &&
+                AppUidUtils.isManagedAppUid(uid, prefs.freezeDualApp) &&
+                SystemState.isRunningLaunchMode() &&
+                !SystemState.isForegroundBinderBound(uid) &&
+                SystemState.isUidFrozen(uid)
+            ) {
+                val pkg = SystemState.getPackageNameForUid(uid)
+                val rule = thawInterceptRule(uid, pkg, "execute_service", prefs)
+                if (rule != null && param.blockSafely()) {
+                    recordThawIntercept(uid, pkg, "execute_service", rule, prefs)
+                    return@HookSpec
+                }
+            }
+            if (!AppUidUtils.isDualAppUid(uid)) return@HookSpec
+            if (!prefs.freezeDualApp) return@HookSpec
             val self = param.thisObject ?: return@HookSpec
             SystemState.handleNotifyExecuteServiceForDualUid(self, uid)
-            param.result = null
+            param.blockSafely()
         }
     )
 
@@ -1522,10 +1628,28 @@ object FreezeGateHooks {
     )
 
     /**
+     * 计算 `ListAppsManager#isInWhiteList(pkg)` 的最终返回值：
+     * - 用户免冻白名单（主用户）优先放行返回 `true`；
+     * - 官方原本返回 `true`（命中 ROM `USE_DATA_WHITE_LIST` / `BRIGHT_WHITE_LIST`）时，
+     *   若目标命中用户显式配置的 `forceFreezeSet` 且不处于模块白名单或系统硬保护，改写为 `false`。
+     */
+    internal fun resolveWhiteListQueryOverride(
+        originalResult: Boolean,
+        isPrimaryWhite: Boolean,
+        isPrimaryForceFreeze: Boolean,
+        isProtected: Boolean,
+    ): Boolean = when {
+        isPrimaryWhite -> true
+        originalResult && isPrimaryForceFreeze && !isProtected -> false
+        else -> originalResult
+    }
+
+    /**
      * S44（澎湃 OS3 / OS4）：ListAppsManager#isInWhiteList(String)
      *
-     * 查询层补充主用户免冻白名单（仅 `whiteAppSet`），使 `preCheckSystemApp` 与
-     * `checkFilterWhitelist` 的 `WHITE_APP` 原因与模块配置保持一致。
+     * 查询层同时落实主用户免冻白名单补充（`whiteAppSet` → `true`）与强制冻结覆写
+     * （`forceFreezeSet` 且非硬保护 → 覆写官方本地/亮屏白名单为 `false`），
+     * 使 `preCheckSystemApp` 与 `checkFilterWhitelist` 的 `WHITE_APP` 裁决与模块策略一致。
      */
     fun buildS44WhiteListQueryHook(): HookSpec = HookSpec(
         id = "S44_WHITE_LIST_QUERY",
@@ -1535,16 +1659,174 @@ object FreezeGateHooks {
         paramTypes = listOf(String::class.java),
         mode = HookMode.AFTER,
         deoptimizeCallers = listOf(
+            DeoptimizeTarget(CLASS_POLICY_MAKER, "isAllowFreeze"),
+            DeoptimizeTarget(CLASS_POLICY_MAKER, "checkCannotFreezePolicy"),
             DeoptimizeTarget(CLASS_POLICY_MAKER, "preCheckSystemApp"),
             DeoptimizeTarget(CLASS_POLICY_MAKER, "checkFilterWhitelist"),
         ),
         after = { param ->
             val pkg = param.args.getOrNull(0) as? String ?: return@HookSpec
-            if (param.result == true) return@HookSpec
-            if (!SystemState.isPrimaryUserWhitePackage(pkg)) return@HookSpec
-            param.result = true
+            val originalResult = param.result == true
+            val isPrimaryWhite = SystemState.isPrimaryUserWhitePackage(pkg)
+            val isPrimaryForceFreeze = !isPrimaryWhite && SystemState.isPrimaryUserForceFreezePackage(pkg)
+            val isProtected = isPrimaryForceFreeze && (
+                pkg in BuiltinProtect.FREEZE_EXEMPT_PACKAGES ||
+                    ActiveImeTracker.isProtectedSystemServiceApp(
+                        SystemState.systemContext,
+                        pkg,
+                        PrefReader.systemPrefs,
+                    )
+                )
+            val resolved = resolveWhiteListQueryOverride(
+                originalResult = originalResult,
+                isPrimaryWhite = isPrimaryWhite,
+                isPrimaryForceFreeze = isPrimaryForceFreeze,
+                isProtected = isProtected,
+            )
+            if (resolved != originalResult) {
+                param.result = resolved
+            }
         }
     )
+
+    /**
+     * S66（MIUI 14 – OS4）：GreezeManagerService#reportNet(int uid, long now)
+     *
+     * Launch Mode 3 秒窗口内收到网络数据包时，系统不走 `thawUid(..., "packet")` 而是改投
+     * `addLaunchModeQiutList(uid)`，随后由 `QuitLaunchModeAction` 以 `"launch_mode"` 原因解冻，
+     * 从而绕过 `ignoreNetworkWakeSet` / `blockThawSet`。
+     * 此处仅在「系统调用方且处于 Launch Mode 窗口且目标已冻结」时按 `"packet"` 复用既有
+     * `GateDecision.decideThaw` 源头拦截，不影响 `messageAppSet`、非 LM 路径以及 `bf`/`signal` 关键系统通道。
+     */
+    fun buildS66LmReportNetHook(): HookSpec = HookSpec(
+        id = "S66_LM_REPORT_NET",
+        name = "GreezeManagerService#reportNet",
+        targetClass = CLASS_GREEZE_SERVICE,
+        methodName = "reportNet",
+        paramTypes = listOf(Int::class.javaPrimitiveType!!, Long::class.javaPrimitiveType!!),
+        mode = HookMode.BEFORE,
+        before = { param ->
+            if (!SystemState.isGreezeReady) return@HookSpec
+            val callingUid = android.os.Binder.getCallingUid()
+            if (callingUid != android.os.Process.SYSTEM_UID && callingUid != android.os.Process.ROOT_UID) {
+                return@HookSpec
+            }
+            val uid = param.args.getOrNull(0) as? Int ?: return@HookSpec
+            val prefs = PrefReader.systemPrefs
+            if (!AppUidUtils.isManagedAppUid(uid, prefs.freezeDualApp)) return@HookSpec
+            if (!SystemState.isRunningLaunchMode() || !SystemState.isUidFrozen(uid)) return@HookSpec
+            val pkg = SystemState.getPackageNameForUid(uid) ?: return@HookSpec
+            val rule = thawInterceptRule(uid, pkg, "packet", prefs) ?: return@HookSpec
+            if (param.blockSafely()) {
+                recordThawIntercept(uid, pkg, "packet", rule, prefs)
+            }
+        }
+    )
+
+    /**
+     * S67（OS3 / OS4）：GreezeManagerService#notifyExcuteServices(int uid, boolean fg, String why)
+     *
+     * OS3/OS4 上 Launch Mode 期间的后台服务调度（`!fg`）会改投 `addLaunchModeQiutList(uid)`，
+     * 借 `"launch_mode"` 绕过 `blockThawSet`。通过 3 参门控与 S30（1 参）互斥，仅在
+     * `!fg && isRunningLaunchMode && isUidFrozen` 时按 `"execute_service"` 源头拦截
+     * （先判 `isRunningLaunchMode()` 避免在 AMS 锁内高频触碰 `mFrozenPids`）。
+     */
+    fun buildS67LmExecuteServiceHook(classLoader: ClassLoader): HookSpec = HookSpec(
+        id = "S67_LM_EXECUTE_SERVICE",
+        name = "GreezeManagerService#notifyExcuteServices(3)",
+        targetClass = CLASS_GREEZE_SERVICE,
+        methodName = "notifyExcuteServices",
+        paramTypes = listOf(
+            Int::class.javaPrimitiveType!!,
+            Boolean::class.javaPrimitiveType!!,
+            String::class.java,
+        ),
+        gate = {
+            val clazz = XReflect.findClassIfExists(CLASS_GREEZE_SERVICE, classLoader)
+            clazz?.declaredMethods?.any {
+                it.name == "notifyExcuteServices" &&
+                    it.parameterCount == 3 &&
+                    it.parameterTypes[0] == Int::class.javaPrimitiveType &&
+                    it.parameterTypes[1] == Boolean::class.javaPrimitiveType &&
+                    it.parameterTypes[2] == String::class.java
+            } == true
+        },
+        deoptimizeCallers = listOf(
+            DeoptimizeTarget("$CLASS_GREEZE_SERVICE\$LocalService", "notifyExcuteServices"),
+            DeoptimizeTarget("com.android.server.am.ActivityManagerServiceImpl", "notifyExcuteServices"),
+        ),
+        mode = HookMode.BEFORE,
+        before = { param ->
+            if (!SystemState.isGreezeReady) return@HookSpec
+            val fg = param.args.getOrNull(1) as? Boolean ?: return@HookSpec
+            if (fg) return@HookSpec
+            val uid = param.args.getOrNull(0) as? Int ?: return@HookSpec
+            val prefs = PrefReader.systemPrefs
+            if (!AppUidUtils.isManagedAppUid(uid, prefs.freezeDualApp)) return@HookSpec
+            if (!SystemState.isRunningLaunchMode() || !SystemState.isUidFrozen(uid)) return@HookSpec
+            val pkg = SystemState.getPackageNameForUid(uid) ?: return@HookSpec
+            val rule = thawInterceptRule(uid, pkg, "execute_service", prefs) ?: return@HookSpec
+            if (param.blockSafely()) {
+                recordThawIntercept(uid, pkg, "execute_service", rule, prefs)
+            }
+        }
+    )
+
+    /**
+     * S68（MIUI 14 – OS4）：AurogonImmobulusMode#addLaunchModeQiutList / addLaunchModeQuitList(AurogonAppInfo)
+     *
+     * 仅拦截 `AurogonAppInfo` 重载（由 `freezeActionForLaunchMode` 调用，不经过 `dealSignalEvent` /
+     * `reportBinderTrans` / `reportNet` / `notifyExcuteServices`）：对国际版 `isAutoStartRestrict`
+     * 等路径试图把显式配置了 `forceFreezeSet` / `blockThawSet` 的有图标第三方应用加入退出解冻列表
+     * 的情况，在入队源头阻止，保留系统应用、无图标组件、前台服务与白名单的原生节奏。
+     * 动态适配 OS1 部分版本将 `Qiut` 修正为 `Quit` 的拼写差异。
+     */
+    fun buildS68LmQuitListGuardHook(classLoader: ClassLoader): HookSpec {
+        val resolvedMethodName = if (RomCapabilities.hasMethod(CLASS_AUROGON_MODE, "addLaunchModeQuitList", classLoader)) {
+            "addLaunchModeQuitList"
+        } else {
+            "addLaunchModeQiutList"
+        }
+        return HookSpec(
+            id = "S68_LM_QUIT_LIST_GUARD",
+            name = "AurogonImmobulusMode#$resolvedMethodName",
+            targetClass = CLASS_AUROGON_MODE,
+            methodName = resolvedMethodName,
+            paramTypes = listOf(CLASS_AUROGON_APP_INFO),
+            deoptimizeCallers = listOf(
+                DeoptimizeTarget(CLASS_AUROGON_MODE, "freezeActionForLaunchMode"),
+                DeoptimizeTarget(CLASS_AUROGON_MODE, "triggerLaunchModeAction"),
+            ),
+            mode = HookMode.BEFORE,
+            before = { param ->
+                if (!SystemState.isGreezeReady) return@HookSpec
+                val appInfo = param.args.getOrNull(0) ?: return@HookSpec
+                val uid = XReflect.getIntFieldOr(appInfo, "mUid", default = -1)
+                val prefs = PrefReader.systemPrefs
+                if (!AppUidUtils.isManagedAppUid(uid, prefs.freezeDualApp)) return@HookSpec
+                val pkg = runCatching { XReflect.getObjectField(appInfo, "mPackageName") as? String }.getOrNull()
+                    ?: SystemState.getPackageNameForUid(uid)
+                    ?: return@HookSpec
+                val isSystemApp = runCatching {
+                    XReflect.findFieldOrNull(appInfo.javaClass, "isSystemApp")?.getBoolean(appInfo) ?: false
+                }.getOrDefault(false)
+                val hasIcon = runCatching {
+                    XReflect.findFieldOrNull(appInfo.javaClass, "hasIcon")?.getBoolean(appInfo) ?: false
+                }.getOrDefault(false)
+                val ctx = buildSystemGateContext(uid, pkg, includeGreezeLiveForeground = true)
+                if (!GateDecision.shouldSkipLaunchModeQuitListForApp(ctx, isSystemApp, hasIcon, prefs)) {
+                    return@HookSpec
+                }
+                if (!param.blockSafely()) return@HookSpec
+                if (prefs.isLog) {
+                    val merged = LogThrottle.acquire("lm-quit-guard|$uid")
+                    if (merged >= 0) {
+                        Logger.info("Launch Mode 跳过加入退出解冻队列: $pkg (UID=$uid)${LogThrottle.suffix(merged)}")
+                    }
+                }
+            }
+        )
+    }
 
     /**
      * 校验 `AurogonFilterManager#filter(uid, pkg, policy)` 是否应由模块免冻白名单收紧拦截。

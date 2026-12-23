@@ -231,7 +231,8 @@ object AppFreezeDiagnoser {
                     pkg = candidate,
                 ) == true
             }
-            if (officialWhite && gateReason != GateReason.WHITE_LIST) {
+            val overriddenByS44 = !isDualApp && inForceFreeze && !gateReason.blocksFreeze
+            if (officialWhite && gateReason != GateReason.WHITE_LIST && !overriddenByS44) {
                 items.add(
                     AppFreezeDiagnosisItem(
                         code = "official_system_white",

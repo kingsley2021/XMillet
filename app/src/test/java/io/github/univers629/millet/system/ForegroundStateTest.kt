@@ -70,4 +70,13 @@ class ForegroundStateTest {
         ForegroundState.installScreenStateForTest(true)
         assertEquals(true, SystemState.isPackageCurrentlyForeground("com.example.fg"))
     }
+
+    @Test
+    fun setScreenStateOffClearsLastToFrontPackage() {
+        ForegroundState.nowProvider = { clock }
+        SystemState.lastToFrontPackage = "com.example.fg"
+        ForegroundState.setScreenState(false)
+        assertEquals("", SystemState.lastToFrontPackage)
+        assertEquals(false, SystemState.isPackageCurrentlyForegroundForThaw("com.example.fg"))
+    }
 }

@@ -299,4 +299,19 @@ class WakeGovernancePolicyTest {
         isAutomaticAccountSync = isAutomaticAccountSync,
         isManualOrExpeditedSync = isManualOrExpeditedSync,
     )
+
+    @Test
+    fun `push notification click actions are distinguished from background push arrivals`() {
+        assertTrue(BroadcastGovernancePolicy.isPushNotificationClickAction("com.xiaomi.mipush.MESSAGE_CLICKED"))
+        assertTrue(BroadcastGovernancePolicy.isPushNotificationClickAction("com.xiaomi.mipush.NOTIFICATION_MESSAGE_CLICKED"))
+        assertTrue(BroadcastGovernancePolicy.isPushNotificationClickAction("com.xiaomi.mipush.miui.CLICK_MESSAGE"))
+        assertTrue(BroadcastGovernancePolicy.isPushNotificationClickAction("com.huawei.android.push.intent.CLICK"))
+        assertTrue(BroadcastGovernancePolicy.isPushNotificationClickAction("com.vendor.push.action.NOTIFICATION_CLICK"))
+        assertFalse(BroadcastGovernancePolicy.isPushNotificationClickAction("com.xiaomi.mipush.RECEIVE_MESSAGE"))
+        assertFalse(BroadcastGovernancePolicy.isPushNotificationClickAction("com.xiaomi.mipush.MESSAGE_ARRIVED"))
+        assertFalse(BroadcastGovernancePolicy.isPushNotificationClickAction("com.xiaomi.mipush.COMMAND_RESULT"))
+        assertFalse(BroadcastGovernancePolicy.isPushNotificationClickAction("com.google.android.c2dm.intent.RECEIVE"))
+        assertFalse(BroadcastGovernancePolicy.isPushNotificationClickAction(null))
+        assertFalse(BroadcastGovernancePolicy.isPushNotificationClickAction(""))
+    }
 }

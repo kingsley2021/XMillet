@@ -42,7 +42,7 @@ XMillet 基于 Modern LibXposed API（API 102）同时注入两个系统作用�
 | `S7` | `GreezeManagerService#freezeAction` | `BEFORE_AND_AFTER` | 全版本 | 单 UID 冻结总闸；OS1–OS3 为 4 参 `(int, int, String, boolean)`，OS4 扩展为 5 参 `(int, int, String, boolean, boolean)`，由 `paramResolver` 适配 |
 | `S8` | `AurogonImmobulusMode#checkAppStatusForFreeze` | `BEFORE` | 全版本 | 最早一道冻结否决门，拦截白名单/系统服务角色等硬保护目标进入冻结队列 |
 | `S17` | `GreezeManagerService#freezeProcess` | `AFTER` | `simplifyLog` 门控 | 记录单进程级冻结事件与 UID 冻结进程占比（跳过 WebView 沙盒进程） |
-| `S18` | `GreezeManagerService#thawProcess` | `AFTER` | `simplifyLog` 门控 | 异步从 `/proc/<pid>/status` 反查 UID 并更新进程解冻记账 |
+| `S18` | `GreezeManagerService#thawProcess` | `BEFORE_AND_AFTER` | 全版本 | `before` 拦截绕过 `thawUid` 的单进程解冻请求（同线程由 `S20` 已原子放行的 `thawUid` 内部循环不再二次拆半拦截）；`after` 在 `simplifyLog` 开启时异步更新进程解冻记账 |
 | `S20` | `GreezeManagerService#thawUid` | `BEFORE_AND_AFTER` | 全版本 | 单 UID 同步解冻闸门，执行 `GateDecision.decideThaw`（禁止插电解冻、亮屏保持冻结、后台解冻压制、禁同步 Binder、忽略网络唤醒） |
 | `S21` | `GreezeManagerService#thawUids` | `BEFORE_AND_AFTER` | 全版本 | 批量 UID 解冻闸门，逐 UID 复用 `decideThaw` 过滤被拦截目标 |
 | `S22` | `GreezeManagerService#dispatchThawEvent` | `BEFORE_AND_AFTER` | 存在即装 | 解冻事件最终派发点；安装成功后作为 `FreezeStatsRecorder` 的精确解冻记账源 |
@@ -51,8 +51,11 @@ XMillet 基于 Modern LibXposed API（API 102）同时注入两个系统作用�
 | `S27` | `GreezeManagerService#thawAll` | `BEFORE` | 全版本 | 全量解冻入口 `(String reason) -> boolean`；按 `disableCharge` / `disableScreenOnThaw` 拦截全量解冻，并在拦截后异步单独放行白名单与亮屏豁免目标 |
 | `S33_POLICY_ALLOW_FREEZE` | `com.miui.server.greeze.power.PolicyMaker#isAllowFreeze` | `AFTER` | OS4 | OS4 移除 `FrozenAppController` 后，冻结资格判定下沉至 `PolicyMaker`；命中硬保护目标时将 `FREEZE_ABLE` 改写为 `CANNOT_FREEZE` |
 | `S43_LIST_APPS_INIT` | `com.miui.server.greeze.power.ListAppsManager#<init>` | `AFTER` | OS3–OS4 | 构造完成后记录类句柄并将主用户免冻白名单（`whiteAppSet`）差分同步进 `USE_DATA_WHITE_LIST`，按需触发云白名单屏蔽 |
-| `S44_WHITE_LIST_QUERY` | `com.miui.server.greeze.power.ListAppsManager#isInWhiteList` | `AFTER` | OS3–OS4 | 查询层补充主用户免冻白名单，使 `preCheckSystemApp` 与 `checkFilterWhitelist` 的 `WHITE_APP` 原因与模块策略一致 |
+| `S44_WHITE_LIST_QUERY` | `com.miui.server.greeze.power.ListAppsManager#isInWhiteList` | `AFTER` | OS3–OS4 | 查询层同步落实主用户免冻白名单补充（`whiteAppSet` → `true`）与强制冻结覆写（`forceFreezeSet` 且非硬保护 → 覆写官方本地/亮屏白名单为 `false`） |
 | `S45_AUROGON_FILTER` | `com.miui.server.greeze.AurogonFilterManager#filter` | `BEFORE_AND_AFTER` | OS3–OS4 | `before` 对命中 `forceFreezeSet` 且非硬保护的受管 UID 剥离 `policy` 中的 `MSG_FILTER_NO_RESTRICT_CASE(64)`（仅跳过 `NO_RESTRICT_APP` 豁免，保留音视频/定位/前台等运行态安全位）；`after` 对含 64 位且命中 `whiteAppSet` 的受管 UID 改写为 `false` 并置位 `mContinueReason = 64`（仅对冻结主路径 `537029184` 计入保护统计） |
+| `S66_LM_REPORT_NET` | `GreezeManagerService#reportNet` | `BEFORE` | MIUI 14–OS4 | Launch Mode 3 秒窗口内对已冻结受管 UID 收到网络包时按 `"packet"` 复用 `GateDecision.decideThaw` 源头拦截，防止借 `"launch_mode"` 绕过 `ignoreNetworkWakeSet` / `blockThawSet` |
+| `S67_LM_EXECUTE_SERVICE` | `GreezeManagerService#notifyExcuteServices(3)` | `BEFORE` | 仅存在 3 参 `(int, boolean, String)` 重载（OS3–OS4） | 与 `S30` 互斥；Launch Mode 3 秒窗口内对已冻结受管 UID 的后台服务调度（`!fg`）按 `"execute_service"` 复用 `GateDecision.decideThaw` 源头拦截 |
+| `S68_LM_QUIT_LIST_GUARD` | `AurogonImmobulusMode#addLaunchModeQiutList` / `addLaunchModeQuitList` | `BEFORE` | MIUI 14–OS4 | 仅拦截 `AurogonAppInfo` 重载并自动适配 `Qiut`/`Quit` 拼写差异：阻止国际版 `isAutoStartRestrict` 等路径把显式配置了 `forceFreezeSet` / `blockThawSet` 的有图标第三方应用加入退出解冻列表，不触碰 `bf`/`signal` 等关键系统通道 |
 
 ### 4. 广播、WakeLock、查杀防护与双开 / 云白名单
 
@@ -66,7 +69,7 @@ XMillet 基于 Modern LibXposed API（API 102）同时注入两个系统作用�
 | `S22_KILL` | `miui.process.ProcessManager#kill` | `BEFORE` | 全版本 | `system_server` 侧查杀守卫：目标已处于冻结态或开启 `disableKill` 时拦截查杀并记入统计 |
 | `S28` | `AurogonImmobulusMode#isUidValid` | `BEFORE` | OS2–OS4 | 绕过 OS2 机型白名单与 OS3/OS4 云控 `mDoubleAppCtrlCloud`，按 `freezeDualApp` 开关控制 `userId == 999` 准入 |
 | `S29` | `GreezeManagerService#checkStateForScrOff` | `BEFORE` | OS2–OS4 | 解除 `uid <= 19999` 上限，使双开应用进入息屏状态检查 |
-| `S30` | `GreezeManagerService#notifyExcuteServices` | `BEFORE` | 仅存在单参 `(int)` 重载（MIUI 14–OS2） | 补齐双开 UID 的服务启动通知；OS3/OS4 为 3 参重载且已自带 `999` 放行，门控自动跳过 |
+| `S30` | `GreezeManagerService#notifyExcuteServices` | `BEFORE` | 仅存在单参 `(int)` 重载（MIUI 14–OS2） | 与 `S67` 互斥；Launch Mode 3 秒窗口内按 `"execute_service"` 源头拦截已冻结受管目标，并补齐双开 UID 的服务启动通知；OS3/OS4 为 3 参重载且已自带 `999` 放行，门控自动跳过 |
 | `S31` | `AurogonImmobulusMode#updateTargetList` | `BEFORE` | 仅无 `isUidValid` 时（MIUI 14 / OS1） | 将双开 UID 加入 `mImmobulusTargetList` |
 | `S32_CLOUD_FROZEN_WL` | `com.miui.server.greeze.power.ListAppsManager#dealCloudWhiteList` | `BEFORE` | OS3–OS4 | 拦截系统侧官方云墓碑白名单注入，并缓存原始串以支持关闭开关后免重启热恢复 |
 

@@ -198,9 +198,6 @@ object FreezeReasonClassifier {
         "same uid",
         "subprocess",
         "ime",
-        "notifi",
-        "pendingnotify",
-        "pending notify",
         "cmd thuid",
         "cmd thpid",
         "shell thaw all",
@@ -210,7 +207,6 @@ object FreezeReasonClassifier {
         "packet",
         "net change",
         "network connect",
-        "signal",
     )
 
     fun isSyncBinderThawReason(reason: String): Boolean {
@@ -222,6 +218,9 @@ object FreezeReasonClassifier {
         val norm = normalizeReason(reason)
         if (norm.isEmpty()) return false
         return isUserOpenReasonNormalized(norm) ||
+            isNotificationOpenNormalized(norm) ||
+            isProcessSignalNormalized(norm) ||
+            isFgBinderNormalized(norm) ||
             isSyncBinderNormalized(norm) ||
             isNetworkWakeNormalized(norm) ||
             norm in ALLOWED_NORMALIZED_REASONS ||
@@ -254,6 +253,9 @@ object FreezeReasonClassifier {
 
     fun isUserOpenReason(reason: String): Boolean =
         isUserOpenReasonNormalized(normalizeReason(reason))
+
+    fun isNotificationOpenReason(reason: String): Boolean =
+        isNotificationOpenNormalized(normalizeReason(reason))
 
     fun isBroadcastReason(reason: String): Boolean =
         isBroadcastNormalized(normalizeReason(reason))
@@ -288,7 +290,8 @@ object FreezeReasonClassifier {
             norm.startsWith("activity start") ||
             norm == "activity resume" ||
             norm == "fg activity" ||
-            norm == "multitask"
+            norm == "multitask" ||
+            norm.startsWith("launching ")
 
     private fun isUserOpenReasonNormalized(norm: String): Boolean =
         isToFrontNormalized(norm) ||
@@ -297,7 +300,6 @@ object FreezeReasonClassifier {
             norm == "smallw" ||
             norm == "small win" ||
             norm == "focus" ||
-            norm == "ui bar" ||
             norm == "process start" ||
             norm == "display on" ||
             norm == "virtualdisplay" ||
@@ -306,8 +308,17 @@ object FreezeReasonClassifier {
             norm == "app function" ||
             norm == "keycode"
 
+    private fun isFgBinderNormalized(norm: String): Boolean =
+        norm.startsWith("fg binder from ")
+
+    private fun isNotificationOpenNormalized(norm: String): Boolean =
+        norm == "notifi" || norm == "pendingnotify" || norm == "pending notify"
+
+    private fun isProcessSignalNormalized(norm: String): Boolean =
+        norm == "signal" || norm.startsWith("signal ") || norm.startsWith("receive signal")
+
     private fun isNetworkWakeNormalized(norm: String): Boolean =
-        norm in NETWORK_NORMALIZED_REASONS || norm.startsWith("signal ")
+        norm in NETWORK_NORMALIZED_REASONS
 
     private fun isBroadcastNormalized(norm: String): Boolean =
         norm == "broadcast" ||

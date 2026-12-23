@@ -276,7 +276,7 @@ internal object GateDecision {
     }
 
     /**
-     * 解冻闸门统一裁决（供 S20/S21/S24/S26/S27 共用）。
+     * 解冻闸门统一裁决（供 S18/S20/S21/S24/S26/S27/S30/S66/S67 共用）。
      *
      * @param pushHandoffActive 系统推送刚投递过「需要应用自己构建通知」的广播，窗口内放行一次广播解冻
      * @param proxyNotifyCovered 系统推送刚替该应用代发过通知，窗口内继续拦截它自身的广播唤醒以免重复通知
@@ -296,7 +296,9 @@ internal object GateDecision {
         ) {
             return ThawGateVerdict.Allow(ThawAllowReason.UNMANAGED_OR_UNREADY)
         }
-        if (FreezeReasonClassifier.isUserOpenReason(reason)) {
+        if (FreezeReasonClassifier.isUserOpenReason(reason) ||
+            FreezeReasonClassifier.isNotificationOpenReason(reason)
+        ) {
             return ThawGateVerdict.Allow(ThawAllowReason.USER_OPEN)
         }
         if (ctx.isCurrentlyForeground()) {
@@ -318,6 +320,7 @@ internal object GateDecision {
             AppUidUtils.containsAnyPolicyTarget(prefs.messageAppSet, pkgs, ctx.uid)
         val normReason = FreezeReasonClassifier.normalizeReason(reason)
         val allowedForActiveMessage = isActiveMessageApp && (normReason == "mipush" || normReason == "alarm")
+        val isPushDeliveryOrBroadcast = FreezeReasonClassifier.isBroadcastThawReason(reason) || normReason == "mipush"
         val rule = when {
             FreezeReasonClassifier.isSyncBinderThawReason(reason) &&
                 AppUidUtils.containsAnyPolicyTarget(prefs.forbidSyncBinderSet, pkgs, ctx.uid) ->
@@ -331,7 +334,7 @@ internal object GateDecision {
                 InterceptRule.NO_SCREEN_ON_THAW
             AppUidUtils.containsAnyPolicyTarget(prefs.blockThawSet, pkgs, ctx.uid) &&
                 !allowedForActiveMessage &&
-                !(pushHandoffActive && FreezeReasonClassifier.isBroadcastThawReason(reason)) &&
+                !(pushHandoffActive && isPushDeliveryOrBroadcast) &&
                 // 广播类解冻维持历史语义（消息应用靠自身广播/长连接唤醒收消息）；
                 // 仅当该应用的推送由推送服务代发通知时继续拦截其自身广播唤醒，避免重复通知。
                 (!FreezeReasonClassifier.isAllowedThawReason(reason) ||
@@ -376,5 +379,29 @@ internal object GateDecision {
         } else {
             BroadcastGateVerdict.DelegateToRom
         }
+    }
+
+    /**
+     * Launch Mode（`AurogonImmobulusMode#addLaunchModeQiutList(AurogonAppInfo)`）入队源头过滤。
+     *
+     * 仅针对具备桌面图标的非系统应用且用户显式配置了 `forceFreezeSet` 或 `blockThawSet` 的目标，
+     * 阻止国际版 `isAutoStartRestrict` 等路径将其加入退出后自动解冻队列；
+     * 系统应用、无图标组件、未开启双开冻结的 user 999 实例以及所有受冻结保护目标均原样放行。
+     */
+    fun shouldSkipLaunchModeQuitListForApp(
+        ctx: AppGateContext,
+        isSystemApp: Boolean,
+        hasIcon: Boolean,
+        prefs: PrefsSnapshot,
+    ): Boolean {
+        if (isSystemApp || !hasIcon) return false
+        if (!AppUidUtils.isManagedAppUid(ctx.uid, prefs.freezeDualApp)) return false
+        if (ctx.isCurrentlyForeground()) return false
+        val pkgs = ctx.allPackages
+        if (pkgs.isEmpty()) return false
+        val explicitlyRestricted = AppUidUtils.containsAnyPolicyTarget(prefs.forceFreezeSet, pkgs, ctx.uid) ||
+            AppUidUtils.containsAnyPolicyTarget(prefs.blockThawSet, pkgs, ctx.uid)
+        if (!explicitlyRestricted) return false
+        return !decideFreeze(ctx, prefs, checkFgs = true).blocksFreeze
     }
 }

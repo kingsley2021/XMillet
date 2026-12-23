@@ -14,7 +14,7 @@ android {
         applicationId = "io.github.univers629.millet"
         minSdk = 33
         targetSdk = 37
-        versionCode = 1602
+        versionCode = 1603
         versionName = "1.6.0"
 
         ndk {

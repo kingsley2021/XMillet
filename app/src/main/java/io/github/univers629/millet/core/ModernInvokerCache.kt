@@ -45,8 +45,7 @@ object ModernInvokerCache {
         if (method in failedMethods) return null
         val xposed = ModernBridge.xposedModule ?: return null
         return try {
-            val invoker = xposed.getInvoker(method)
-            invoker.setType(XposedInterface.Invoker.Type.ORIGIN)
+            val invoker = xposed.getInvoker(method).setType(XposedInterface.Invoker.Type.ORIGIN)
             if (originInvokers.size >= MAX_ENTRIES && !originInvokers.containsKey(method)) {
                 originInvokers.clear()
             }

@@ -352,7 +352,6 @@ class GateDecisionTest {
             "smallw",
             "small_win",
             "focus",
-            "ui_bar",
             "process_start",
             "process start",
             "display_on",
@@ -361,6 +360,10 @@ class GateDecisionTest {
             "carwith_cast",
             "app_function",
             "keycode",
+            "Launching com.example.app/.MainActivity from 1000 com.miui.home",
+            "pending_notify",
+            "PendingNotify",
+            "notifi",
         )
         for (reason in userOpenReasons) {
             assertEquals(
@@ -370,7 +373,33 @@ class GateDecisionTest {
             )
         }
 
-        // HyperOS 4 snake_case sync binder and network wake still hit dedicated rules.
+        // 前台 Binder 通信与 POSIX 进程信号归为 ALLOWED_BY_POLICY（不计入 USER_OPEN）；
+        // Bright new_process 是冻结后台进程的原因，不再误判为 USER_OPEN。
+        assertEquals(
+            ThawGateVerdict.Allow(ThawAllowReason.ALLOWED_BY_POLICY),
+            GateDecision.decideThaw(ctx, "fg Binder from 1000", prefs),
+        )
+        assertEquals(
+            ThawGateVerdict.Allow(ThawAllowReason.ALLOWED_BY_POLICY),
+            GateDecision.decideThaw(ctx, "receive signal pid=1234", prefs),
+        )
+        assertEquals(
+            ThawGateVerdict.Intercept(InterceptRule.BLOCK_THAW),
+            GateDecision.decideThaw(ctx, "Bright new_process", prefs),
+        )
+
+        // ui_bar 不再无条件豁免 blockThawSet（避免下拉控制中心反复解冻米家等强压制应用）；普通应用仍正常放行。
+        assertEquals(
+            ThawGateVerdict.Intercept(InterceptRule.BLOCK_THAW),
+            GateDecision.decideThaw(ctx, "ui_bar", prefs),
+        )
+        assertEquals(
+            ThawGateVerdict.Allow(ThawAllowReason.ALLOWED_BY_POLICY),
+            GateDecision.decideThaw(ctx, "ui_bar", PrefsSnapshot()),
+        )
+
+        // HyperOS 4 snake_case sync binder and network wake still hit dedicated rules;
+        // POSIX 进程信号（signal_other / signal_iso）不再误判为网络唤醒。
         assertEquals(
             ThawGateVerdict.Intercept(InterceptRule.FORBID_SYNC_BINDER),
             GateDecision.decideThaw(ctx, "sync_binder0", prefs),
@@ -384,8 +413,12 @@ class GateDecisionTest {
             GateDecision.decideThaw(ctx, "packet", prefs),
         )
         assertEquals(
-            ThawGateVerdict.Intercept(InterceptRule.IGNORE_NETWORK),
+            ThawGateVerdict.Allow(ThawAllowReason.ALLOWED_BY_POLICY),
             GateDecision.decideThaw(ctx, "signal_other9", prefs),
+        )
+        assertEquals(
+            ThawGateVerdict.Allow(ThawAllowReason.ALLOWED_BY_POLICY),
+            GateDecision.decideThaw(ctx, "signal_iso", prefs),
         )
         assertEquals(
             ThawGateVerdict.Intercept(InterceptRule.IGNORE_NETWORK),
@@ -631,5 +664,339 @@ class GateDecisionTest {
             GateReason.PUSH_WAKE_GRACE,
             GateDecision.decideFreeze(graceOnly, nonForcedPrefs, checkFgs = true),
         )
+    }
+
+    @Test
+    fun `push handoff allows notification click broadcast and mipush even under proxyNotifyCovered`() {
+        val prefs = PrefsSnapshot(
+            blockThawSet = setOf("com.tencent.mobileqq"),
+            ignoreNetworkWakeSet = setOf("com.tencent.mobileqq"),
+        )
+        val ctx = AppGateContext(10201, "com.tencent.mobileqq", isUidFrozen = { true })
+
+        // 无 handoff 时，24h 代发通知标记会继续拦截后台 broadcast 与 mipush 唤醒。
+        assertEquals(
+            ThawGateVerdict.Intercept(InterceptRule.BLOCK_THAW),
+            GateDecision.decideThaw(ctx, "broadcast", prefs, pushHandoffActive = false, proxyNotifyCovered = true),
+        )
+        assertEquals(
+            ThawGateVerdict.Intercept(InterceptRule.BLOCK_THAW),
+            GateDecision.decideThaw(ctx, "mipush", prefs, pushHandoffActive = false, proxyNotifyCovered = true),
+        )
+
+        // 用户点击通知（S24 MESSAGE_CLICKED 或 pending_notify 授予 handoff）后，短窗口内必须放行广播与 mipush，
+        // 但不得借机放行非广播/非推送原因（如后台服务或定时任务）。
+        assertEquals(
+            ThawGateVerdict.Allow(ThawAllowReason.ALLOWED_BY_POLICY),
+            GateDecision.decideThaw(ctx, "broadcast", prefs, pushHandoffActive = true, proxyNotifyCovered = true),
+        )
+        assertEquals(
+            ThawGateVerdict.Allow(ThawAllowReason.ALLOWED_BY_POLICY),
+            GateDecision.decideThaw(ctx, "mipush", prefs, pushHandoffActive = true, proxyNotifyCovered = true),
+        )
+        assertEquals(
+            ThawGateVerdict.Intercept(InterceptRule.BLOCK_THAW),
+            GateDecision.decideThaw(ctx, "execute_service", prefs, pushHandoffActive = true, proxyNotifyCovered = true),
+        )
+        assertEquals(
+            ThawGateVerdict.Intercept(InterceptRule.BLOCK_THAW),
+            GateDecision.decideThaw(ctx, "alarm", prefs, pushHandoffActive = true, proxyNotifyCovered = true),
+        )
+    }
+
+    @Test
+    fun `shouldSkipLaunchModeQuitListForApp only skips explicitly restricted non-system icon apps`() {
+        val prefs = PrefsSnapshot(
+            forceFreezeSet = setOf("com.example.forced"),
+            blockThawSet = setOf("com.example.blocked"),
+            whiteAppSet = setOf("com.example.white"),
+            freezeDualApp = false,
+        )
+        val forcedCtx = AppGateContext(10310, "com.example.forced")
+        val blockedCtx = AppGateContext(10311, "com.example.blocked")
+        val normalCtx = AppGateContext(10312, "com.example.normal")
+        val whiteCtx = AppGateContext(10313, "com.example.white")
+        val dualCtx = AppGateContext(99910310, "com.example.forced")
+        val fgCtx = AppGateContext(10310, "com.example.forced", isCurrentlyForeground = { true })
+
+        assertTrue(GateDecision.shouldSkipLaunchModeQuitListForApp(forcedCtx, isSystemApp = false, hasIcon = true, prefs))
+        assertTrue(GateDecision.shouldSkipLaunchModeQuitListForApp(blockedCtx, isSystemApp = false, hasIcon = true, prefs))
+        // 系统应用、无图标插件、普通第三方、白名单、前台与关闭双开冻结时的 user 999 均保持原生入队。
+        assertFalse(GateDecision.shouldSkipLaunchModeQuitListForApp(forcedCtx, isSystemApp = true, hasIcon = true, prefs))
+        assertFalse(GateDecision.shouldSkipLaunchModeQuitListForApp(forcedCtx, isSystemApp = false, hasIcon = false, prefs))
+        assertFalse(GateDecision.shouldSkipLaunchModeQuitListForApp(normalCtx, isSystemApp = false, hasIcon = true, prefs))
+        assertFalse(GateDecision.shouldSkipLaunchModeQuitListForApp(whiteCtx, isSystemApp = false, hasIcon = true, prefs))
+        assertFalse(GateDecision.shouldSkipLaunchModeQuitListForApp(fgCtx, isSystemApp = false, hasIcon = true, prefs))
+        assertFalse(GateDecision.shouldSkipLaunchModeQuitListForApp(dualCtx, isSystemApp = false, hasIcon = true, prefs))
+        assertTrue(
+            GateDecision.shouldSkipLaunchModeQuitListForApp(
+                dualCtx,
+                isSystemApp = false,
+                hasIcon = true,
+                prefs.copy(freezeDualApp = true, forceFreezeSet = setOf("com.example.forced#999")),
+            )
+        )
+        // 非强冻的 blockThaw 目标持有活跃前台服务（配置了 notFreezeWhenHasFgsSet）或作为默认输入法时，保持原生入队。
+        val blockedWithFgsCtx = AppGateContext(10311, "com.example.blocked", hasForegroundService = { true })
+        assertFalse(
+            GateDecision.shouldSkipLaunchModeQuitListForApp(
+                blockedWithFgsCtx,
+                isSystemApp = false,
+                hasIcon = true,
+                prefs.copy(notFreezeWhenHasFgsSet = setOf("com.example.blocked")),
+            )
+        )
+        val blockedImeCtx = AppGateContext(
+            10311,
+            "com.example.blocked",
+            serviceRoleProvider = { ServiceRoleProtection.DEFAULT_IME },
+        )
+        assertFalse(GateDecision.shouldSkipLaunchModeQuitListForApp(blockedImeCtx, isSystemApp = false, hasIcon = true, prefs))
+    }
+
+    @Test
+    fun `resolveWhiteListQueryOverride lets forceFreeze override official whitelist except protected apps`() {
+        // 官方白名单（如米家在 BRIGHT_WHITE_LIST）被显式强冻且非硬保护时覆写为 false。
+        assertFalse(
+            io.github.univers629.millet.system.FreezeGateHooks.resolveWhiteListQueryOverride(
+                originalResult = true,
+                isPrimaryWhite = false,
+                isPrimaryForceFreeze = true,
+                isProtected = false,
+            )
+        )
+        // 官方原本不在白名单时即使处于强冻仍保持 false。
+        assertFalse(
+            io.github.univers629.millet.system.FreezeGateHooks.resolveWhiteListQueryOverride(
+                originalResult = false,
+                isPrimaryWhite = false,
+                isPrimaryForceFreeze = true,
+                isProtected = false,
+            )
+        )
+        // 硬保护（如输入法/BuiltinProtect）即使误加入强冻，也保持官方白名单放行。
+        assertTrue(
+            io.github.univers629.millet.system.FreezeGateHooks.resolveWhiteListQueryOverride(
+                originalResult = true,
+                isPrimaryWhite = false,
+                isPrimaryForceFreeze = true,
+                isProtected = true,
+            )
+        )
+        // 模块免冻白名单永远返回 true（优先级高于强冻）。
+        assertTrue(
+            io.github.univers629.millet.system.FreezeGateHooks.resolveWhiteListQueryOverride(
+                originalResult = false,
+                isPrimaryWhite = true,
+                isPrimaryForceFreeze = false,
+                isProtected = false,
+            )
+        )
+        assertTrue(
+            io.github.univers629.millet.system.FreezeGateHooks.resolveWhiteListQueryOverride(
+                originalResult = false,
+                isPrimaryWhite = true,
+                isPrimaryForceFreeze = true,
+                isProtected = false,
+            )
+        )
+        // 未配置强冻时保持官方原结果不变。
+        assertTrue(
+            io.github.univers629.millet.system.FreezeGateHooks.resolveWhiteListQueryOverride(
+                originalResult = true,
+                isPrimaryWhite = false,
+                isPrimaryForceFreeze = false,
+                isProtected = false,
+            )
+        )
+    }
+
+    @Test
+    fun `isGreezeForegroundUid matches only topAppUid or launchingAppUid while screen is not off`() {
+        assertTrue(
+            io.github.univers629.millet.system.SystemState.isGreezeForegroundUid(
+                uid = 10373,
+                screenOn = true,
+                topAppUid = 10373,
+                launchingAppUid = -1,
+            )
+        )
+        assertTrue(
+            io.github.univers629.millet.system.SystemState.isGreezeForegroundUid(
+                uid = 10373,
+                screenOn = true,
+                topAppUid = 10362,
+                launchingAppUid = 10373,
+            )
+        )
+        assertTrue(
+            io.github.univers629.millet.system.SystemState.isGreezeForegroundUid(
+                uid = 10373,
+                screenOn = null,
+                topAppUid = 10373,
+                launchingAppUid = -1,
+            )
+        )
+        assertFalse(
+            io.github.univers629.millet.system.SystemState.isGreezeForegroundUid(
+                uid = 10373,
+                screenOn = true,
+                topAppUid = 10362,
+                launchingAppUid = -1,
+            )
+        )
+        // 熄屏或非受管 UID 一律返回 false。
+        assertFalse(
+            io.github.univers629.millet.system.SystemState.isGreezeForegroundUid(
+                uid = 10373,
+                screenOn = false,
+                topAppUid = 10373,
+                launchingAppUid = 10373,
+            )
+        )
+        assertFalse(
+            io.github.univers629.millet.system.SystemState.isGreezeForegroundUid(
+                uid = 1000,
+                screenOn = true,
+                topAppUid = 1000,
+                launchingAppUid = 1000,
+            )
+        )
+    }
+
+    @Test
+    fun `isPackageCurrentlyForegroundForThaw does not fail open on expired ForegroundState snapshot`() {
+        val prevLast = io.github.univers629.millet.system.SystemState.lastToFrontPackage
+        val prevNow = io.github.univers629.millet.system.ForegroundState.nowProvider
+        try {
+            var now = 20_000L
+            io.github.univers629.millet.system.ForegroundState.nowProvider = { now }
+            io.github.univers629.millet.system.SystemState.lastToFrontPackage = ""
+            io.github.univers629.millet.system.ForegroundState.installScreenStateForTest(true)
+            io.github.univers629.millet.system.ForegroundState.installForTest(null)
+            // 冻结侧保守按「可能在前台」处理，避免误冻；解冻侧绝不因快照过期而把冻结后台应用放行成前台。
+            assertTrue(io.github.univers629.millet.system.SystemState.isPackageCurrentlyForeground("com.tencent.mobileqq"))
+            assertFalse(io.github.univers629.millet.system.SystemState.isPackageCurrentlyForegroundForThaw("com.tencent.mobileqq"))
+
+            // 亮屏且刚切至前台（lastToFrontPackage 命中）时放行；熄屏即使残留也不放行。
+            io.github.univers629.millet.system.SystemState.lastToFrontPackage = "com.tencent.mobileqq"
+            assertTrue(io.github.univers629.millet.system.SystemState.isPackageCurrentlyForegroundForThaw("com.tencent.mobileqq"))
+            io.github.univers629.millet.system.ForegroundState.installScreenStateForTest(false)
+            assertFalse(io.github.univers629.millet.system.SystemState.isPackageCurrentlyForegroundForThaw("com.tencent.mobileqq"))
+            io.github.univers629.millet.system.ForegroundState.installScreenStateForTest(true)
+            io.github.univers629.millet.system.SystemState.lastToFrontPackage = ""
+
+            // 快照明确可见时，解冻侧仍识别为前台；超过 8s TTL 过期后退回 false。
+            io.github.univers629.millet.system.ForegroundState.installForTest(
+                io.github.univers629.millet.system.ForegroundState.Snapshot(
+                    updatedAtElapsed = now,
+                    visiblePackages = setOf("com.tencent.mobileqq"),
+                    visibleUids = setOf(10373),
+                    processNames = emptyMap(),
+                )
+            )
+            assertTrue(io.github.univers629.millet.system.SystemState.isPackageCurrentlyForegroundForThaw("com.tencent.mobileqq"))
+            now += 9_000L
+            assertFalse(io.github.univers629.millet.system.SystemState.isPackageCurrentlyForegroundForThaw("com.tencent.mobileqq"))
+        } finally {
+            io.github.univers629.millet.system.ForegroundState.nowProvider = prevNow
+            io.github.univers629.millet.system.ForegroundState.installForTest(null)
+            io.github.univers629.millet.system.ForegroundState.installScreenStateForTest(null)
+            io.github.univers629.millet.system.SystemState.lastToFrontPackage = prevLast
+        }
+    }
+
+    @Test
+    fun `authorizedThawUid keeps S20 thawUid and nested S18 thawProcess atomic per thread`() {
+        fun fakeParam(): UnifiedHookParam = object : UnifiedHookParam {
+            override val thisObject: Any? = null
+            override val args: Array<Any?> = emptyArray()
+            override val method: java.lang.reflect.Member? = null
+            override var result: Any? = null
+            override var throwable: Throwable? = null
+            override var isSkipped: Boolean = false
+            override fun invokeOriginal(): Any? = null
+        }
+        val outer = fakeParam()
+        val inner = fakeParam()
+        val unknown = fakeParam()
+
+        // 系统 UID（< 10000）不入栈，未知 param 退出不破坏状态。
+        io.github.univers629.millet.system.FreezeGateHooks.enterAuthorizedThawUid(outer, 1000)
+        assertFalse(io.github.univers629.millet.system.FreezeGateHooks.isAuthorizedThawUidOnCurrentThread(1000))
+        io.github.univers629.millet.system.FreezeGateHooks.exitAuthorizedThawUid(unknown)
+
+        assertFalse(io.github.univers629.millet.system.FreezeGateHooks.isAuthorizedThawUidOnCurrentThread(10373))
+        io.github.univers629.millet.system.FreezeGateHooks.enterAuthorizedThawUid(outer, 10373)
+        assertTrue(io.github.univers629.millet.system.FreezeGateHooks.isAuthorizedThawUidOnCurrentThread(10373))
+        assertFalse(io.github.univers629.millet.system.FreezeGateHooks.isAuthorizedThawUidOnCurrentThread(10296))
+
+        io.github.univers629.millet.system.FreezeGateHooks.enterAuthorizedThawUid(inner, 10296)
+        assertTrue(io.github.univers629.millet.system.FreezeGateHooks.isAuthorizedThawUidOnCurrentThread(10373))
+        assertTrue(io.github.univers629.millet.system.FreezeGateHooks.isAuthorizedThawUidOnCurrentThread(10296))
+
+        // 未知 param 不影响已入栈条目。
+        io.github.univers629.millet.system.FreezeGateHooks.exitAuthorizedThawUid(unknown)
+        assertTrue(io.github.univers629.millet.system.FreezeGateHooks.isAuthorizedThawUidOnCurrentThread(10373))
+        assertTrue(io.github.univers629.millet.system.FreezeGateHooks.isAuthorizedThawUidOnCurrentThread(10296))
+
+        // 乱序退出（先退 outer 再退 inner）时仍准确按引用移除并清理空栈。
+        io.github.univers629.millet.system.FreezeGateHooks.exitAuthorizedThawUid(outer)
+        assertFalse(io.github.univers629.millet.system.FreezeGateHooks.isAuthorizedThawUidOnCurrentThread(10373))
+        assertTrue(io.github.univers629.millet.system.FreezeGateHooks.isAuthorizedThawUidOnCurrentThread(10296))
+
+        io.github.univers629.millet.system.FreezeGateHooks.exitAuthorizedThawUid(inner)
+        assertFalse(io.github.univers629.millet.system.FreezeGateHooks.isAuthorizedThawUidOnCurrentThread(10296))
+    }
+
+    @Test
+    fun `clearLastToFrontIfMatches atomically clears only matching frozen package`() {
+        val prevLast = io.github.univers629.millet.system.SystemState.lastToFrontPackage
+        val cacheField = UidPackageCache::class.java.getDeclaredField("cache").apply { isAccessible = true }
+        @Suppress("UNCHECKED_CAST")
+        val cacheMap = cacheField.get(UidPackageCache) as java.util.concurrent.ConcurrentHashMap<Int, List<String>>
+        val prev10373 = cacheMap[10373]
+        val prev10296 = cacheMap[10296]
+        try {
+            cacheMap[10373] = listOf("com.tencent.mobileqq")
+            cacheMap[10296] = listOf("com.tencent.mm")
+            io.github.univers629.millet.system.SystemState.lastToFrontPackage = "com.tencent.mobileqq"
+
+            // 非受管 UID 与不匹配应用不清空。
+            io.github.univers629.millet.system.SystemState.clearLastToFrontIfMatches(listOf(1000, 10296))
+            assertEquals("com.tencent.mobileqq", io.github.univers629.millet.system.SystemState.lastToFrontPackage)
+
+            // 命中当前 lastToFrontPackage 的 UID 冻结后立即清空。
+            io.github.univers629.millet.system.SystemState.clearLastToFrontIfMatches(listOf(10296, 10373))
+            assertEquals("", io.github.univers629.millet.system.SystemState.lastToFrontPackage)
+        } finally {
+            if (prev10373 == null) cacheMap.remove(10373) else cacheMap[10373] = prev10373
+            if (prev10296 == null) cacheMap.remove(10296) else cacheMap[10296] = prev10296
+            io.github.univers629.millet.system.SystemState.lastToFrontPackage = prevLast
+        }
+    }
+
+    @Test
+    fun `primaryUserForceFreezePackageSnapshot isolates user 0 from dual app entries`() {
+        val prefsField = PrefReader::class.java.getDeclaredField("systemPrefs").apply { isAccessible = true }
+        val prevPrefs = prefsField.get(PrefReader)
+        try {
+            io.github.univers629.millet.system.SystemState.resetCloudFrozenWhiteListCacheForTest()
+            prefsField.set(
+                PrefReader,
+                PrefsSnapshot(
+                    forceFreezeSet = setOf("com.xiaomi.smarthome", "com.tencent.mm#999"),
+                )
+            )
+            assertTrue(io.github.univers629.millet.system.SystemState.isPrimaryUserForceFreezePackage("com.xiaomi.smarthome"))
+            assertFalse(io.github.univers629.millet.system.SystemState.isPrimaryUserForceFreezePackage("com.tencent.mm"))
+
+            prefsField.set(PrefReader, PrefsSnapshot(forceFreezeSet = emptySet()))
+            io.github.univers629.millet.system.SystemState.refreshPrimaryUserForceFreezePackageSnapshot()
+            assertFalse(io.github.univers629.millet.system.SystemState.isPrimaryUserForceFreezePackage("com.xiaomi.smarthome"))
+        } finally {
+            prefsField.set(PrefReader, prevPrefs)
+            io.github.univers629.millet.system.SystemState.resetCloudFrozenWhiteListCacheForTest()
+        }
     }
 }

@@ -41,7 +41,7 @@ import io.github.univers629.millet.ipc.SystemBinderService
  * - S15: ProcessList#removeProcessNameLocked (after, 无条件)
  * - S16: ProcessList#handleProcessStartedLocked (after, simplifyLog 门控)
  * - S17: GreezeManagerService#freezeProcess (after, simplifyLog 门控)
- * - S18: GreezeManagerService#thawProcess (after, simplifyLog 门控)
+ * - S18: GreezeManagerService#thawProcess (before + after, 全版本)
  * - S19: AnrHelper#appNotResponding / deferAppNotResponding (before, 遍历 getDeclaredMethods())
  * - S20: GreezeManagerService#thawUid (before)
  * - S34: DeviceIdleController#isUpcomingAlarmClock (before, 强制推进期间全状态短路)
@@ -103,6 +103,9 @@ object SystemHooks {
                         runCatching { SystemState.thawWhitelistedFrozenUids(snapshot.whiteAppSet) }
                             .onFailure { Logger.error("解冻免冻白名单应用失败", it) }
                     }
+                    if (changedKey == PrefsKeys.FORCE_FREEZE_SET || changedKey == "*") {
+                        SystemState.refreshPrimaryUserForceFreezePackageSnapshot()
+                    }
                     if (changedKey == PrefsKeys.OOM_PROTECT_SET ||
                         changedKey == PrefsKeys.WHITE_APP_SET ||
                         changedKey == "*"
@@ -144,8 +147,7 @@ object SystemHooks {
         AnrAndProcessHooks.buildS4AddProcessNameHook(),
         AnrAndProcessHooks.buildS15RemoveProcessNameHook(),
         AnrAndProcessHooks.buildS16HandleProcessStartedHook(),
-        FreezeGateHooks.buildS17FreezeProcessHook(),
-        FreezeGateHooks.buildS18ThawProcessHook()
+        FreezeGateHooks.buildS17FreezeProcessHook()
     )
 
     private fun buildPostAnrSpecs(classLoader: ClassLoader): List<HookSpec> = listOf(
@@ -153,6 +155,8 @@ object SystemHooks {
         FreezeGateHooks.buildS6FreezeUidsHook(),
         FreezeGateHooks.buildS23FreezePidsHook(),
         FreezeGateHooks.buildS20ThawUidHook(),
+        // 紧邻 S20 安装 S18，收窄热重载期间 S20/S18 跨代切换窗口
+        FreezeGateHooks.buildS18ThawProcessHook(),
         FreezeGateHooks.buildS21ThawUidsProbeHook(),
         FreezeGateHooks.buildS22DispatchThawProbeHook(),
         FreezeGateHooks.buildS7FreezeActionHook(),
@@ -167,6 +171,10 @@ object SystemHooks {
         FreezeGateHooks.buildS43ListAppsManagerInitHook(),
         FreezeGateHooks.buildS44WhiteListQueryHook(),
         FreezeGateHooks.buildS45AurogonFilterHook(),
+        // Launch Mode 3 秒窗口源头策略守卫（仅按原始原因拦 packet/execute_service 及国际版自启动入队）
+        FreezeGateHooks.buildS66LmReportNetHook(),
+        FreezeGateHooks.buildS67LmExecuteServiceHook(classLoader),
+        FreezeGateHooks.buildS68LmQuitListGuardHook(classLoader),
         BroadcastAndDozeHooks.buildS9BroadcastSkipPolicyHook(),
         BroadcastAndDozeHooks.buildS9StaticBroadcastSkipHook(),
         BroadcastAndDozeHooks.buildS10BroadcastQueueDeliverHook(),
@@ -253,8 +261,10 @@ object SystemHooks {
         if (PrefReader.systemPrefs.blockCloudFrozenWhitelist) {
             SystemState.syncCloudFrozenWhiteListToListAppsManager(block = true, classLoader = classLoader)
         }
-        // OS3/OS4：ListAppsManager 可能早于 Hook 完成构造，启动期补同步一次主用户免冻白名单
+        // OS3/OS4：ListAppsManager 可能早于 Hook 完成构造，启动期补同步一次主用户免冻白名单与强冻快照
         SystemState.refreshPrimaryUserWhitePackageSnapshot()
+        SystemState.refreshPrimaryUserForceFreezePackageSnapshot()
+        ActiveImeTracker.warmUpAsync(SystemState.systemContext)
         runCatching { SystemState.syncUserWhiteListToListAppsManager(loader = classLoader) }
             .onSuccess { delta ->
                 if (delta != null && (delta.first > 0 || delta.second > 0)) {
@@ -281,6 +291,7 @@ object SystemHooks {
         // 先收敛 Doze 退出并同步汇报给统计引擎，再由 FreezeStatsRecorder 落盘，防止 Doze 会话统计丢失
         try { BroadcastAndDozeHooks.onHotReloading() } catch (_: Throwable) {}
         try { FreezeStatsRecorder.onHotReloading() } catch (_: Throwable) {}
+        try { FreezeGateHooks.onHotReloading() } catch (_: Throwable) {}
         try { ActiveImeTracker.onHotReloading() } catch (_: Throwable) {}
         try { SystemBinderService.onHotReloading() } catch (_: Throwable) {}
         try { ForegroundState.stop() } catch (_: Throwable) {}
