@@ -21,6 +21,16 @@
     <string name="shell_select_item_left">Links einen Eintrag auswählen</string>
     <string name="shell_module_updated_title">Modul aktualisiert</string>
     <string name="shell_module_updated_message">Das XMillet-Modul wurde aktualisiert. System-Framework neu starten, um die neueste Hook-Logik zu laden.</string>
+    <string name="shell_hot_reload_reminder_title">Hot Reload erforderlich</string>
+    <string name="shell_hot_reload_reminder_summary">Eine neuere Modulversion ist installiert, aber die folgenden Kernprozesse nutzen noch die vorherige Version. Jetzt per Hot Reload neu laden, um die neuesten Hooks ohne Neustart zu übernehmen.</string>
+    <string name="shell_hot_reload_reminder_summary_failed">Der automatische Hot Reload ist für die folgenden Kernprozesse fehlgeschlagen. Manuell erneut versuchen oder das Gerät bei anhaltendem Fehler neu starten.</string>
+    <string name="shell_hot_reload_target_system">System-Framework</string>
+    <string name="shell_hot_reload_target_powerkeeper">Akku und Leistung</string>
+    <string name="shell_hot_reload_state_stale">Ausstehend</string>
+    <string name="shell_hot_reload_state_failed">Fehlgeschlagen</string>
+    <string name="shell_hot_reload_now">Jetzt neu laden</string>
+    <string name="shell_hot_reload_retry">Erneut versuchen</string>
+    <string name="shell_hot_reload_reloading">Wird geladen…</string>
     <string name="shell_open_browser_failed">Browser kann nicht geöffnet werden</string>
     <string name="shell_open_browser_failed_detail">Browser kann nicht geöffnet werden: %1$s</string>
     <string name="shell_update_open_release_page">Release-Seite öffnen</string>

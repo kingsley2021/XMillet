@@ -21,6 +21,16 @@
     <string name="shell_select_item_left">选择左侧任意一项</string>
     <string name="shell_module_updated_title">模块已更新</string>
     <string name="shell_module_updated_message">检测到 XMillet 模块已更新，请重启系统框架以加载最新 Hook 逻辑。</string>
+    <string name="shell_hot_reload_reminder_title">模块待热重载</string>
+    <string name="shell_hot_reload_reminder_summary">检测到模块已更新，但以下核心进程尚未完成热重载。立即热重载即可加载最新 Hook 逻辑，无需重启手机。</string>
+    <string name="shell_hot_reload_reminder_summary_failed">以下核心进程的自动热重载未成功，可尝试手动热重载；若持续失败请重启设备。</string>
+    <string name="shell_hot_reload_target_system">系统框架</string>
+    <string name="shell_hot_reload_target_powerkeeper">电量与性能</string>
+    <string name="shell_hot_reload_state_stale">待重载</string>
+    <string name="shell_hot_reload_state_failed">重载失败</string>
+    <string name="shell_hot_reload_now">立即热重载</string>
+    <string name="shell_hot_reload_retry">重试热重载</string>
+    <string name="shell_hot_reload_reloading">热重载中…</string>
     <string name="shell_open_browser_failed">无法打开浏览器</string>
     <string name="shell_open_browser_failed_detail">无法打开浏览器：%1$s</string>
     <string name="shell_update_open_release_page">前往发布页</string>

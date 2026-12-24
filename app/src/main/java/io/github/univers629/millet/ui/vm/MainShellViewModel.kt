@@ -2,10 +2,17 @@ package io.github.univers629.millet.ui.vm
 
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
+import io.github.univers629.millet.BuildConfig
+import io.github.univers629.millet.core.XposedPrefsBridge
 import io.github.univers629.millet.ui.component.BottomBarDestination
+import io.github.univers629.millet.ui.component.HotReloadReminderDecision
+import io.github.univers629.millet.ui.component.HotReloadReminderPolicy
+import io.github.univers629.millet.ui.component.HotReloadReminderUiState
 import io.github.univers629.millet.ui.data.PolicyRepository
 import io.github.univers629.millet.ui.data.RuntimeAndAppsRepository
 import io.github.univers629.millet.ui.theme.UiThemeState
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -19,6 +26,7 @@ import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /**
  * 主窗口壳层 ViewModel（宿主 Activity 级作用域）：
@@ -32,9 +40,27 @@ class MainShellViewModel(
     policyRepo: PolicyRepository,
     private val runtimeRepo: RuntimeAndAppsRepository,
     private val startupStageDelayMs: Long = STARTUP_STAGE_DELAY_MS,
+    private val currentVersionCode: Int = BuildConfig.VERSION_CODE,
+    private val hotReloadCheckDelayMs: Long = HotReloadReminderPolicy.INITIAL_DELAY_MS,
+    private val hotReloadRecheckDelayMs: Long = HotReloadReminderPolicy.RELOADING_RECHECK_DELAY_MS,
+    private val frameworkStateFlow: StateFlow<XposedPrefsBridge.XposedFrameworkState> =
+        XposedPrefsBridge.frameworkState,
+    private val refreshFrameworkState: suspend () -> XposedPrefsBridge.XposedFrameworkState = {
+        withContext(Dispatchers.IO) { XposedPrefsBridge.refreshFrameworkState() }
+    },
+    private val triggerHotReload: (onResult: (succeeded: Int, total: Int, summary: String) -> Unit) -> Unit = { cb ->
+        XposedPrefsBridge.hotReloadStaleTargets(allowForceAll = false, onResult = cb)
+    },
 ) : ViewModel() {
 
     private val foregroundStartMutex = Mutex()
+    private val hotReloadCheckMutex = Mutex()
+
+    private val _hotReloadReminderState = MutableStateFlow(HotReloadReminderUiState())
+    val hotReloadReminderState: StateFlow<HotReloadReminderUiState> = _hotReloadReminderState.asStateFlow()
+
+    private var hasCompletedHotReloadCheck = false
+    private var dismissedHotReloadSignature: String? = null
 
     private val _isProvisioned = MutableStateFlow(initialProvisioned)
     val isProvisioned: StateFlow<Boolean> = _isProvisioned.asStateFlow()
@@ -77,6 +103,17 @@ class MainShellViewModel(
         viewModelScope.launch {
             policyRepo.prefsFlow.collect { snapshot ->
                 themeState.syncFromSnapshot(snapshot)
+            }
+        }
+        viewModelScope.launch {
+            frameworkStateFlow.collect { state ->
+                val current = _hotReloadReminderState.value
+                if (!current.visible || current.isReloading) return@collect
+                if (!state.isServiceConnected || !state.canManualHotReload || state.staleTargets.isEmpty()) {
+                    _hotReloadReminderState.value = HotReloadReminderUiState()
+                } else {
+                    _hotReloadReminderState.value = current.copy(targets = state.staleTargets)
+                }
             }
         }
     }
@@ -124,6 +161,97 @@ class MainShellViewModel(
                 runtimeRepo.refreshKernelDiagnostics(force = false)
                 runtimeRepo.refreshInstalledPackages(force = false, visible = false)
             }
+        }
+    }
+
+    private suspend fun safeRefreshFrameworkState(): XposedPrefsBridge.XposedFrameworkState = try {
+        refreshFrameworkState()
+    } catch (c: CancellationException) {
+        throw c
+    } catch (_: Throwable) {
+        frameworkStateFlow.value
+    }
+
+    /**
+     * 启动进入前台后的单次待热重载检测（无常驻轮询）：
+     * - 固定延迟 [hotReloadCheckDelayMs]（默认 6 秒）后查询一次最新框架目标状态，避开更新后的自动热重载窗口；
+     * - 若恰好处于 `RELOADING`，仅再单次延迟 [hotReloadRecheckDelayMs]（默认 3 秒）复核一次；
+     * - 完成一次完整判定后在本应用进程生命周期内不再重复触发；若在延迟期内退到后台（协程取消），
+     *   下次回到前台时仍可正常完成这唯一一次检测。
+     */
+    suspend fun checkHotReloadReminderOnce() {
+        if (hasCompletedHotReloadCheck || hotReloadCheckMutex.isLocked) return
+        hotReloadCheckMutex.withLock {
+            if (hasCompletedHotReloadCheck) return
+            if (hotReloadCheckDelayMs > 0L) delay(hotReloadCheckDelayMs)
+            var state = safeRefreshFrameworkState()
+            var decision = HotReloadReminderPolicy.evaluate(
+                frameworkState = state,
+                currentVersionCode = currentVersionCode,
+                dismissedSignature = dismissedHotReloadSignature,
+            )
+            if (decision is HotReloadReminderDecision.WaitForReloading) {
+                if (hotReloadRecheckDelayMs > 0L) delay(hotReloadRecheckDelayMs)
+                state = safeRefreshFrameworkState()
+                decision = HotReloadReminderPolicy.evaluate(
+                    frameworkState = state,
+                    currentVersionCode = currentVersionCode,
+                    dismissedSignature = dismissedHotReloadSignature,
+                )
+            }
+            hasCompletedHotReloadCheck = true
+            if (decision is HotReloadReminderDecision.Prompt) {
+                _hotReloadReminderState.value = HotReloadReminderUiState(
+                    visible = true,
+                    targets = decision.targets,
+                    signature = decision.signature,
+                )
+            }
+        }
+    }
+
+    fun dismissHotReloadReminder() {
+        val current = _hotReloadReminderState.value
+        if (current.isReloading) return
+        dismissedHotReloadSignature = current.signature ?: dismissedHotReloadSignature
+        _hotReloadReminderState.value = HotReloadReminderUiState()
+    }
+
+    fun executeHotReloadFromReminder(onFinished: (succeeded: Boolean, summary: String) -> Unit) {
+        val current = _hotReloadReminderState.value
+        if (current.isReloading) return
+        _hotReloadReminderState.value = current.copy(isReloading = true, errorMessage = null)
+        try {
+            triggerHotReload { succeeded, total, summary ->
+                val latest = frameworkStateFlow.value
+                val remainingStale = latest.staleTargets
+                val resolved = remainingStale.isEmpty() || (total > 0 && succeeded >= total)
+                if (resolved) {
+                    _hotReloadReminderState.value = HotReloadReminderUiState()
+                } else {
+                    _hotReloadReminderState.value = _hotReloadReminderState.value.copy(
+                        visible = true,
+                        targets = remainingStale.ifEmpty { current.targets },
+                        isReloading = false,
+                        errorMessage = summary,
+                    )
+                }
+                if (resolved || succeeded > 0) {
+                    viewModelScope.launch {
+                        runtimeRepo.refreshRuntimeAndProcesses(visible = false, beginPowerKeeperSettle = true)
+                        runtimeRepo.refreshKernelDiagnostics(force = true)
+                    }
+                }
+                onFinished(resolved, summary)
+            }
+        } catch (t: Throwable) {
+            val detail = t.message?.takeIf { it.isNotBlank() } ?: t.javaClass.simpleName
+            _hotReloadReminderState.value = _hotReloadReminderState.value.copy(
+                visible = true,
+                isReloading = false,
+                errorMessage = detail,
+            )
+            onFinished(false, detail)
         }
     }
 

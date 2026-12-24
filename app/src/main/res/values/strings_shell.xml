@@ -21,6 +21,16 @@
     <string name="shell_select_item_left">Select an item on the left</string>
     <string name="shell_module_updated_title">Module updated</string>
     <string name="shell_module_updated_message">The XMillet module has been updated. Restart the system framework to load the latest hook logic.</string>
+    <string name="shell_hot_reload_reminder_title">Hot reload required</string>
+    <string name="shell_hot_reload_reminder_summary">An updated module version is installed, but the core processes below are still running the previous version. Hot reload now to apply the latest hooks without rebooting.</string>
+    <string name="shell_hot_reload_reminder_summary_failed">Automatic hot reload did not complete for the core processes below. Try hot reloading manually, or reboot if it keeps failing.</string>
+    <string name="shell_hot_reload_target_system">System Framework</string>
+    <string name="shell_hot_reload_target_powerkeeper">Battery &amp; performance</string>
+    <string name="shell_hot_reload_state_stale">Pending reload</string>
+    <string name="shell_hot_reload_state_failed">Reload failed</string>
+    <string name="shell_hot_reload_now">Hot reload now</string>
+    <string name="shell_hot_reload_retry">Retry reload</string>
+    <string name="shell_hot_reload_reloading">Reloading…</string>
     <string name="shell_open_browser_failed">Unable to open browser</string>
     <string name="shell_open_browser_failed_detail">Unable to open browser: %1$s</string>
     <string name="shell_update_open_release_page">Open release page</string>

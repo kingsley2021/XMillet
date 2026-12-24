@@ -21,6 +21,16 @@
     <string name="shell_select_item_left">Sélectionnez un élément à gauche</string>
     <string name="shell_module_updated_title">Module mis à jour</string>
     <string name="shell_module_updated_message">Le module XMillet a été mis à jour. Redémarrez le framework système pour charger la dernière logique de hook.</string>
+    <string name="shell_hot_reload_reminder_title">Rechargement à chaud requis</string>
+    <string name="shell_hot_reload_reminder_summary">Une version plus récente du module est installée, mais les processus essentiels ci-dessous exécutent encore l\'ancienne version. Rechargez à chaud maintenant pour appliquer les derniers hooks sans redémarrer.</string>
+    <string name="shell_hot_reload_reminder_summary_failed">Le rechargement à chaud automatique n\'a pas abouti pour les processus essentiels ci-dessous. Essayez un rechargement manuel ou redémarrez l\'appareil si l\'échec persiste.</string>
+    <string name="shell_hot_reload_target_system">Framework système</string>
+    <string name="shell_hot_reload_target_powerkeeper">Batterie et performances</string>
+    <string name="shell_hot_reload_state_stale">En attente</string>
+    <string name="shell_hot_reload_state_failed">Échec</string>
+    <string name="shell_hot_reload_now">Recharger</string>
+    <string name="shell_hot_reload_retry">Réessayer</string>
+    <string name="shell_hot_reload_reloading">Rechargement…</string>
     <string name="shell_open_browser_failed">Impossible d\'ouvrir le navigateur</string>
     <string name="shell_open_browser_failed_detail">Impossible d\'ouvrir le navigateur : %1$s</string>
     <string name="shell_update_open_release_page">Ouvrir la page de version</string>

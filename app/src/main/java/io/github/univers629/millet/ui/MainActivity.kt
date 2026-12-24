@@ -67,12 +67,14 @@ import androidx.lifecycle.viewmodel.compose.viewModel
 import androidx.navigationevent.compose.NavigationBackHandler
 import androidx.navigationevent.compose.rememberNavigationEventState
 import androidx.navigationevent.NavigationEventInfo
+import android.widget.Toast
 import io.github.univers629.millet.BuildConfig
 import io.github.univers629.millet.core.OobeManager
 import io.github.univers629.millet.ipc.PowerKeeperBinderClient
 import io.github.univers629.millet.ui.component.AppUpdateDialogMiuix
 import io.github.univers629.millet.ui.component.BottomBarDestination
 import io.github.univers629.millet.ui.component.BottomBarMiuix
+import io.github.univers629.millet.ui.component.HotReloadReminderDialogMiuix
 import io.github.univers629.millet.ui.component.MainPagerState
 import io.github.univers629.millet.ui.component.MiuixBasicNavigationRail
 import io.github.univers629.millet.ui.component.MiuixConfirmDialog
@@ -121,6 +123,7 @@ import io.github.univers629.millet.ui.util.rememberBlurBackdrop
 import io.github.univers629.millet.ui.util.SettingsDualPaneMinWidth
 import io.github.univers629.millet.ui.util.TopLayerHost
 import io.github.univers629.millet.ui.util.TopLayerState
+import io.github.univers629.millet.ui.util.txt
 import io.github.univers629.millet.ui.vm.MainShellViewModel
 import io.github.univers629.millet.ui.vm.ProcessListViewModel
 import kotlin.math.roundToInt
@@ -287,6 +290,7 @@ class MainActivity : ComponentActivity() {
         val isProvisioned by shellVm.isProvisioned.collectAsStateWithLifecycle()
         val serviceAlive by shellVm.serviceAliveFlow.collectAsStateWithLifecycle()
         val updateNoticeDialog by PowerKeeperBinderClient.appUpdateNoticeFlow.collectAsStateWithLifecycle()
+        val hotReloadReminder by shellVm.hotReloadReminderState.collectAsStateWithLifecycle()
         val updateUiState by AppUpdateController.uiState.collectAsStateWithLifecycle()
         val lifecycleOwner = LocalLifecycleOwner.current
         val lifecycleState by lifecycleOwner.lifecycle.currentStateAsState()
@@ -313,6 +317,7 @@ class MainActivity : ComponentActivity() {
                         currentVersionName = BuildConfig.VERSION_NAME,
                     )
                 }
+                launch { shellVm.checkHotReloadReminderOnce() }
                 shellVm.runForegroundPolling()
             }
         }
@@ -381,6 +386,20 @@ class MainActivity : ComponentActivity() {
                 )
             }
 
+            HotReloadReminderDialogMiuix(
+                show = !updateNoticeDialog && hotReloadReminder.visible,
+                targets = hotReloadReminder.targets,
+                currentVersionCode = BuildConfig.VERSION_CODE,
+                isReloading = hotReloadReminder.isReloading,
+                errorMessage = hotReloadReminder.errorMessage,
+                onDismiss = shellVm::dismissHotReloadReminder,
+                onConfirmHotReload = {
+                    shellVm.executeHotReloadFromReminder { _, summary ->
+                        Toast.makeText(this@MainActivity, txt(summary), Toast.LENGTH_SHORT).show()
+                    }
+                },
+            )
+
             var cachedRelease by remember { mutableStateOf(updateUiState.availableRelease) }
             if (updateUiState.availableRelease != null) {
                 cachedRelease = updateUiState.availableRelease
@@ -388,7 +407,7 @@ class MainActivity : ComponentActivity() {
             val displayRelease = updateUiState.availableRelease ?: cachedRelease
             if (displayRelease != null) {
                 AppUpdateDialogMiuix(
-                    show = !updateNoticeDialog && updateUiState.dialogVisible && updateUiState.availableRelease != null,
+                    show = !updateNoticeDialog && !hotReloadReminder.visible && updateUiState.dialogVisible && updateUiState.availableRelease != null,
                     currentVersionName = BuildConfig.VERSION_NAME,
                     release = displayRelease,
                     downloadState = updateUiState.downloadState,

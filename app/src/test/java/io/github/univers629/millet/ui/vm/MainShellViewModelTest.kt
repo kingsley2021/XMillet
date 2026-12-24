@@ -1,13 +1,17 @@
 package io.github.univers629.millet.ui.vm
 
 import android.content.SharedPreferences
+import io.github.libxposed.service.XposedService
 import io.github.univers629.millet.core.CloudListCodec
 import io.github.univers629.millet.core.PolicyFlag
 import io.github.univers629.millet.core.PolicyTemplate
 import io.github.univers629.millet.core.PrefsKeys
+import io.github.univers629.millet.core.XposedPrefsBridge
 import io.github.univers629.millet.ipc.PowerKeeperBinderClient
 import io.github.univers629.millet.ui.MainDispatcherRule
 import io.github.univers629.millet.ui.component.BottomBarDestination
+import io.github.univers629.millet.ui.component.HotReloadReminderDecision
+import io.github.univers629.millet.ui.component.HotReloadReminderPolicy
 import io.github.univers629.millet.ui.data.InMemorySharedPreferences
 import io.github.univers629.millet.ui.data.InstalledPackageSource
 import io.github.univers629.millet.ui.data.PolicyRepository
@@ -22,11 +26,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.StandardTestDispatcher
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
@@ -436,6 +442,285 @@ class MainShellViewModelTest {
         assertEquals(1, statusCalls)
         assertFalse(runtimeRepo.isPowerKeeperSettlingFlow.value)
         assertFalse(runtimeRepo.runtimeStatusFlow.value.powerKeeperConnected)
+
+        repoScope.cancel()
+    }
+
+    private fun frameworkStateWith(
+        vararg targets: XposedPrefsBridge.HookTargetSnapshot,
+        connected: Boolean = true,
+        apiVersion: Int = XposedService.API_102,
+    ) = XposedPrefsBridge.XposedFrameworkState(
+        isServiceConnected = connected,
+        apiVersion = apiVersion,
+        supportsSystemHook = true,
+        supportsRemotePrefs = true,
+        scope = listOf("system", "com.miui.powerkeeper"),
+        runningTargets = targets.toList(),
+    )
+
+    @Test
+    fun hotReloadReminderPolicyEvaluatesTargetsSignaturesAndVersionDelta() {
+        val sysUpToDate = XposedPrefsBridge.HookTargetSnapshot(
+            processName = "system",
+            uid = 1000,
+            pid = 1000,
+            state = XposedPrefsBridge.HookTargetState.UP_TO_DATE,
+            loadedVersionCode = 1603L,
+        )
+        val pkStale = XposedPrefsBridge.HookTargetSnapshot(
+            processName = "com.miui.powerkeeper",
+            uid = 1000,
+            pid = 2000,
+            state = XposedPrefsBridge.HookTargetState.STALE,
+            loadedVersionCode = 1602L,
+        )
+        val sysStale = sysUpToDate.copy(
+            state = XposedPrefsBridge.HookTargetState.STALE,
+            loadedVersionCode = 1602L,
+        )
+        val uiSubprocessFailed = XposedPrefsBridge.HookTargetSnapshot(
+            processName = "com.miui.powerkeeper:ui",
+            uid = 1000,
+            pid = 3000,
+            state = XposedPrefsBridge.HookTargetState.FAILED,
+            loadedVersionCode = 1602L,
+        )
+
+        // 未连接、低 API、全部最新或仅辅助子进程异常时均跳过提醒。
+        assertEquals(
+            HotReloadReminderDecision.Skip,
+            HotReloadReminderPolicy.evaluate(frameworkStateWith(pkStale, connected = false), 1603, null),
+        )
+        assertEquals(
+            HotReloadReminderDecision.Skip,
+            HotReloadReminderPolicy.evaluate(frameworkStateWith(pkStale, apiVersion = XposedService.API_101), 1603, null),
+        )
+        assertEquals(
+            HotReloadReminderDecision.Skip,
+            HotReloadReminderPolicy.evaluate(frameworkStateWith(sysUpToDate, uiSubprocessFailed), 1603, null),
+        )
+
+        // 任一核心进程处于 RELOADING 时返回等待复核。
+        val sysReloading = sysUpToDate.copy(state = XposedPrefsBridge.HookTargetState.RELOADING)
+        assertEquals(
+            HotReloadReminderDecision.WaitForReloading,
+            HotReloadReminderPolicy.evaluate(frameworkStateWith(sysReloading, pkStale), 1603, null),
+        )
+
+        // 签名与目标列表顺序无关；已忽略的签名不重复弹窗。
+        val sigA = HotReloadReminderPolicy.buildSignature(1603, listOf(sysStale, pkStale))
+        val sigB = HotReloadReminderPolicy.buildSignature(1603, listOf(pkStale, sysStale))
+        assertEquals(sigA, sigB)
+
+        val prompt = HotReloadReminderPolicy.evaluate(frameworkStateWith(sysStale, pkStale), 1603, null)
+        assertTrue(prompt is HotReloadReminderDecision.Prompt)
+        assertEquals(sigA, (prompt as HotReloadReminderDecision.Prompt).signature)
+        assertEquals(
+            HotReloadReminderDecision.Skip,
+            HotReloadReminderPolicy.evaluate(frameworkStateWith(sysStale, pkStale), 1603, sigA),
+        )
+
+        assertEquals("v1602 → v1603", HotReloadReminderPolicy.formatVersionDelta(1602L, 1603))
+        assertEquals("v1603", HotReloadReminderPolicy.formatVersionDelta(1603L, 1603))
+        assertNull(HotReloadReminderPolicy.formatVersionDelta(0L, 1603))
+    }
+
+    @Test
+    fun hotReloadReminderWaitsSixSecondsRunsOnceAndRecoversAfterEarlyCancel() = runTest(mainRule.dispatcher) {
+        val staleTarget = XposedPrefsBridge.HookTargetSnapshot(
+            processName = "system",
+            uid = 1000,
+            pid = 1000,
+            state = XposedPrefsBridge.HookTargetState.STALE,
+            loadedVersionCode = 1602L,
+        )
+        val fwFlow = MutableStateFlow(frameworkStateWith(staleTarget))
+        var refreshCalls = 0
+
+        val prefs = InMemorySharedPreferences()
+        val policyRepo = PolicyRepository(prefs, DirectWriter(prefs))
+        val repoScope = CoroutineScope(SupervisorJob() + mainRule.dispatcher)
+        val runtimeRepo = RuntimeAndAppsRepository(
+            policyRepository = policyRepo,
+            packageSource = FakePackageSource(),
+            environmentSource = FakeRuntimeSource(),
+            scope = repoScope,
+            computeDispatcher = mainRule.dispatcher,
+        )
+        val vm = MainShellViewModel(
+            themeState = UiThemeState(prefs),
+            initialProvisioned = true,
+            policyRepo = policyRepo,
+            runtimeRepo = runtimeRepo,
+            currentVersionCode = 1603,
+            frameworkStateFlow = fwFlow,
+            refreshFrameworkState = {
+                refreshCalls++
+                fwFlow.value
+            },
+        )
+
+        // 模拟启动 2 秒后退后台取消：不发任何查询且允许下次回到前台继续完成单次检测。
+        val earlyJob = launch { vm.checkHotReloadReminderOnce() }
+        testScheduler.advanceTimeBy(2_000L)
+        testScheduler.runCurrent()
+        earlyJob.cancel()
+        testScheduler.advanceUntilIdle()
+        assertEquals(0, refreshCalls)
+        assertFalse(vm.hotReloadReminderState.value.visible)
+
+        // 回到前台：满 6 秒前不弹窗，满 6 秒时精确查一次并弹出提醒。
+        val checkJob = launch { vm.checkHotReloadReminderOnce() }
+        testScheduler.advanceTimeBy(5_999L)
+        testScheduler.runCurrent()
+        assertEquals(0, refreshCalls)
+        assertFalse(vm.hotReloadReminderState.value.visible)
+
+        testScheduler.advanceTimeBy(1L)
+        testScheduler.runCurrent()
+        checkJob.join()
+        assertEquals(1, refreshCalls)
+        assertTrue(vm.hotReloadReminderState.value.visible)
+        assertEquals(listOf(staleTarget), vm.hotReloadReminderState.value.targets)
+
+        // 用户关闭后再次触发 checkHotReloadReminderOnce 不再重复查询或弹窗。
+        vm.dismissHotReloadReminder()
+        assertFalse(vm.hotReloadReminderState.value.visible)
+        vm.checkHotReloadReminderOnce()
+        testScheduler.advanceUntilIdle()
+        assertEquals(1, refreshCalls)
+        assertFalse(vm.hotReloadReminderState.value.visible)
+
+        repoScope.cancel()
+    }
+
+    @Test
+    fun hotReloadReminderRechecksOnceWhenReloadingAndHandlesManualReloadOutcomes() = runTest(mainRule.dispatcher) {
+        val sysReloading = XposedPrefsBridge.HookTargetSnapshot(
+            processName = "system",
+            uid = 1000,
+            pid = 1000,
+            state = XposedPrefsBridge.HookTargetState.RELOADING,
+            loadedVersionCode = 1602L,
+        )
+        val sysFailed = sysReloading.copy(state = XposedPrefsBridge.HookTargetState.FAILED)
+        val sysUpdated = sysReloading.copy(
+            state = XposedPrefsBridge.HookTargetState.UP_TO_DATE,
+            loadedVersionCode = 1603L,
+        )
+        val fwFlow = MutableStateFlow(frameworkStateWith(sysReloading))
+        var refreshCalls = 0
+        var reloadCallback: ((Int, Int, String) -> Unit)? = null
+
+        val prefs = InMemorySharedPreferences()
+        val policyRepo = PolicyRepository(prefs, DirectWriter(prefs))
+        val repoScope = CoroutineScope(SupervisorJob() + mainRule.dispatcher)
+        val runtimeRepo = RuntimeAndAppsRepository(
+            policyRepository = policyRepo,
+            packageSource = FakePackageSource(),
+            environmentSource = FakeRuntimeSource(),
+            scope = repoScope,
+            computeDispatcher = mainRule.dispatcher,
+        )
+        val vm = MainShellViewModel(
+            themeState = UiThemeState(prefs),
+            initialProvisioned = true,
+            policyRepo = policyRepo,
+            runtimeRepo = runtimeRepo,
+            currentVersionCode = 1603,
+            frameworkStateFlow = fwFlow,
+            refreshFrameworkState = {
+                refreshCalls++
+                if (refreshCalls == 1) {
+                    frameworkStateWith(sysReloading)
+                } else {
+                    frameworkStateWith(sysFailed).also { fwFlow.value = it }
+                }
+            },
+            triggerHotReload = { cb -> reloadCallback = cb },
+        )
+
+        // 6 秒时命中 RELOADING -> 仅延后 3 秒复核一次，复核为 FAILED 后弹出提醒。
+        val job = launch { vm.checkHotReloadReminderOnce() }
+        testScheduler.advanceTimeBy(6_000L)
+        testScheduler.runCurrent()
+        assertEquals(1, refreshCalls)
+        assertFalse(vm.hotReloadReminderState.value.visible)
+
+        testScheduler.advanceTimeBy(3_000L)
+        testScheduler.runCurrent()
+        job.join()
+        assertEquals(2, refreshCalls)
+        assertTrue(vm.hotReloadReminderState.value.visible)
+
+        // 手动热重载进行中不可关闭，失败后保留弹窗并展示错误摘要。
+        var lastOutcome: Pair<Boolean, String>? = null
+        vm.executeHotReloadFromReminder { ok, summary -> lastOutcome = ok to summary }
+        assertTrue(vm.hotReloadReminderState.value.isReloading)
+        vm.dismissHotReloadReminder()
+        assertTrue(vm.hotReloadReminderState.value.visible)
+
+        reloadCallback?.invoke(0, 1, "failed detail")
+        assertEquals(false to "failed detail", lastOutcome)
+        assertTrue(vm.hotReloadReminderState.value.visible)
+        assertFalse(vm.hotReloadReminderState.value.isReloading)
+        assertEquals("failed detail", vm.hotReloadReminderState.value.errorMessage)
+
+        // 重试成功后自动关闭弹窗。
+        vm.executeHotReloadFromReminder { ok, summary -> lastOutcome = ok to summary }
+        fwFlow.value = frameworkStateWith(sysUpdated)
+        reloadCallback?.invoke(1, 1, "done")
+        testScheduler.advanceUntilIdle()
+        assertEquals(true to "done", lastOutcome)
+        assertFalse(vm.hotReloadReminderState.value.visible)
+
+        repoScope.cancel()
+    }
+
+    @Test
+    fun hotReloadReminderAutoDismissesWhenFrameworkBecomesUpToDateExternally() = runTest(mainRule.dispatcher) {
+        val sysStale = XposedPrefsBridge.HookTargetSnapshot(
+            processName = "system",
+            uid = 1000,
+            pid = 1000,
+            state = XposedPrefsBridge.HookTargetState.STALE,
+            loadedVersionCode = 1602L,
+        )
+        val sysUpdated = sysStale.copy(
+            state = XposedPrefsBridge.HookTargetState.UP_TO_DATE,
+            loadedVersionCode = 1603L,
+        )
+        val fwFlow = MutableStateFlow(frameworkStateWith(sysStale))
+        val prefs = InMemorySharedPreferences()
+        val policyRepo = PolicyRepository(prefs, DirectWriter(prefs))
+        val repoScope = CoroutineScope(SupervisorJob() + mainRule.dispatcher)
+        val runtimeRepo = RuntimeAndAppsRepository(
+            policyRepository = policyRepo,
+            packageSource = FakePackageSource(),
+            environmentSource = FakeRuntimeSource(),
+            scope = repoScope,
+            computeDispatcher = mainRule.dispatcher,
+        )
+        val vm = MainShellViewModel(
+            themeState = UiThemeState(prefs),
+            initialProvisioned = true,
+            policyRepo = policyRepo,
+            runtimeRepo = runtimeRepo,
+            currentVersionCode = 1603,
+            hotReloadCheckDelayMs = 0L,
+            frameworkStateFlow = fwFlow,
+            refreshFrameworkState = { fwFlow.value },
+        )
+
+        vm.checkHotReloadReminderOnce()
+        testScheduler.advanceUntilIdle()
+        assertTrue(vm.hotReloadReminderState.value.visible)
+
+        // 若外部已完成热重载（例如在检测页触发或自动热重载落地），弹窗自动收起。
+        fwFlow.value = frameworkStateWith(sysUpdated)
+        testScheduler.advanceUntilIdle()
+        assertFalse(vm.hotReloadReminderState.value.visible)
 
         repoScope.cancel()
     }
